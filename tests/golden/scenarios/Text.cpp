@@ -187,6 +187,68 @@ void golden::registerTextScenarios() {
         one(s, t);
     }, text);
 
+    // Motion blur (doc/TEXT-MOTION-BLUR.md): fast presets, so the shutter has something to smear.
+    // Box slide with stroke, shadow and a background box; the same with a glow, which is drawn once
+    // at the frame's moment between the averaged bands; per-character spins, flat, tilted and curved.
+    const std::vector<int64_t> MB = {3, 5, 8, 12, 20};
+    add("text.motion_blur_slide_box", {"text", "animation", "motion-blur"}, MB, [](Scene& s) {
+        auto t = spec(s, "Swift", 24.0);
+        t.style.fontFamily = s.font("NotoSans-Bold.ttf");
+        t.style.fontWeight = 700;
+        t.style.strokeColor = "#000000";
+        t.style.strokeWidthRatio = 0.04;
+        t.style.shadowColor = "#000000";
+        t.style.shadowBlurRatio = 0.05;
+        t.style.shadowDistanceRatio = 0.1;
+        t.style.shadowAngle = 40.0;
+        t.style.backgroundColor = "#2050FFCC";
+        t.style.backgroundPaddingXRatio = 0.4;
+        t.style.backgroundPaddingYRatio = 0.25;
+        t.style.backgroundRadiusRatio = 0.3;
+        TextAnimations a; a.inAnimationId = "slide-in-box"; a.inAnimationDuration = 0.8;
+        t.animations = a;
+        one(s, t);
+    }, text);
+
+    add("text.motion_blur_slide_glow", {"text", "animation", "motion-blur", "glow"}, MB, [](Scene& s) {
+        auto t = spec(s, "Swift", 24.0);
+        t.style.fontFamily = s.font("NotoSans-Bold.ttf");
+        t.style.fontWeight = 700;
+        t.style.glowColor = "#FF8040";
+        t.style.glowIntensityRatio = 0.8;
+        t.style.glowRangeRatio = 0.5;
+        TextAnimations a; a.inAnimationId = "slide-in-box"; a.inAnimationDuration = 0.8;
+        t.animations = a;
+        one(s, t);
+    }, text);
+
+    add("text.motion_blur_spin_chars", {"text", "animation", "motion-blur"}, MB, [](Scene& s) {
+        auto t = spec(s, "Spin cycle", 20.0);
+        t.style.fontFamily = s.font("NotoSans-Bold.ttf");
+        t.style.fontWeight = 700;
+        TextAnimations a; a.inAnimationId = "spin-chars"; a.inAnimationDuration = 1.0;
+        t.animations = a;
+        one(s, t);
+    }, text);
+
+    add("text.motion_blur_spin_chars_tilt", {"text", "animation", "motion-blur", "tilt"}, MB, [](Scene& s) {
+        auto t = spec(s, "Spin cycle", 20.0);
+        t.style.fontFamily = s.font("NotoSans-Bold.ttf");
+        t.style.fontWeight = 700;
+        t.transformation.tiltX = 20; t.transformation.tiltY = 25;
+        TextAnimations a; a.inAnimationId = "spin-chars"; a.inAnimationDuration = 1.0;
+        t.animations = a;
+        one(s, t);
+    }, text);
+
+    add("text.motion_blur_spin_curved", {"text", "animation", "motion-blur", "curved"}, MB, [](Scene& s) {
+        auto t = spec(s, "curved spin", 14.0);
+        t.style.curveAngle = 120.0;
+        TextAnimations a; a.inAnimationId = "spin-chars"; a.inAnimationDuration = 1.0;
+        t.animations = a;
+        one(s, t);
+    }, text);
+
     add("text.anim_out_drop_words", {"text", "animation"}, {30, 60, 70, 80, 89}, [](Scene& s) {
         auto t = spec(s, "Words drop away", 16.0);
         TextAnimations a; a.outAnimationId = "drop-words"; a.outAnimationDuration = 1.0;

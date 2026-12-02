@@ -1856,6 +1856,70 @@ void golden::registerUnitScenarios() {
                                                        : std::to_string(round_trip_failures) + " differ"});
         });
 
+    // Text motion blur (doc/TEXT-MOTION-BLUR.md). A frame in which nothing moves must come out
+    // byte-identical with the shutter on and off (the fast path: no samples at all), and a moving
+    // frame must change. The slide is horizontal, so its streak must be wider than it is tall: the
+    // blur is the motion's, not an isotropic one.
+    addCustom("unit.text_motion_blur", {"unit", "text", "motion-blur"}, unitScene,
+        [](Scene& s, std::vector<Captured>&, std::vector<Check>& checks) {
+            using namespace openshot::text;
+            TextClipData data;
+            data.value = "Swift";
+            data.style = recipes::baseStyle(s.font("NotoSans-Bold.ttf"));
+            data.style.fontWeight = 700;
+            data.transformation.size = 24.0;
+            TextAnimations animations;
+            animations.inAnimationId = "slide-in-box";
+            animations.inAnimationDuration = 0.8;
+
+            auto render = [&](const char* shutter, int64_t frame) {
+                setenv("OPENSHOT_TEXT_SHUTTER", shutter, 1);
+                openshot::TextClipReader reader(960, 540, data);
+                reader.SetAnimations(animations, recipes::presets(), 30.0, 3.0);
+                reader.Open();
+                QImage image = reader.GetFrame(frame)->GetImage()->copy();
+                reader.Close();
+                return image;
+            };
+            const QImage stillOn = render("180", 60), stillOff = render("0", 60);
+            const QImage movingOn = render("180", 4), movingOff = render("0", 4);
+            unsetenv("OPENSHOT_TEXT_SHUTTER");
+
+            checks.push_back({"still_identical", stillOn == stillOff,
+                              stillOn == stillOff ? "frame 60 (at rest) byte-identical" : "frame 60 differs"});
+            // Any difference at all, and the inked extent of both frames (alpha over 2 of 255; the
+            // reader's frame is the text alone on transparent).
+            long long diff = 0;
+            const bool sameSize = movingOn.size() == movingOff.size();
+            struct Box { int x0 = 1 << 30, x1 = -1, y0 = 1 << 30, y1 = -1; };
+            auto inked = [](const QImage& im) {
+                Box b;
+                for (int y = 0; y < im.height(); ++y) {
+                    const QRgb* row = reinterpret_cast<const QRgb*>(im.constScanLine(y));
+                    for (int x = 0; x < im.width(); ++x) {
+                        if (qAlpha(row[x]) > 2) { b.x0 = std::min(b.x0, x); b.x1 = std::max(b.x1, x); b.y0 = std::min(b.y0, y); b.y1 = std::max(b.y1, y); }
+                    }
+                }
+                return b;
+            };
+            if (sameSize) {
+                for (int y = 0; y < movingOn.height(); ++y) {
+                    const uchar* a = movingOn.constScanLine(y);
+                    const uchar* b = movingOff.constScanLine(y);
+                    for (int x = 0; x < movingOn.width() * 4; ++x) diff += std::abs(int(a[x]) - int(b[x]));
+                }
+            }
+            checks.push_back({"moving_blurred", sameSize && diff > 0,
+                              "frame 4 (sliding): summed difference " + std::to_string(diff)});
+            // A horizontal streak widens the ink, and leaves its height alone (an isotropic blur
+            // would grow both).
+            const Box on = inked(movingOn), off = inked(movingOff);
+            const int grewX = (on.x1 - on.x0) - (off.x1 - off.x0);
+            const int grewY = (on.y1 - on.y0) - (off.y1 - off.y0);
+            checks.push_back({"streak_horizontal", on.x1 >= 0 && off.x1 >= 0 && grewX >= 8 && grewY <= 2,
+                              "ink grew " + std::to_string(grewX) + " px wide, " + std::to_string(grewY) + " px tall"});
+        });
+
     // A box-level in-animation that starts far zoomed in and blurred, at 4K. Hyper Zoom (the
     // editor's preset, verbatim) opens at sx = sy = 10 with blur 2.67 font sizes; on "Life" at
     // size 30 that asked for a blur of ~12,800 device pixels over a ~13,000 x 8,000 block. Each

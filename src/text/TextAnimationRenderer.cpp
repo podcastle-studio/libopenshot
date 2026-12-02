@@ -297,9 +297,34 @@ void BlockAnimationRenderer::renderBlockAnimated(
     const TextClipPaintStyle& style,
     const std::optional<TextClipBackgroundStyle>& background,
     double originX, double originY, double scale,
-    const TextClipAnimationFrame& animation) {
+    const TextClipAnimationFrame& animation,
+    TextFramePass pass) {
     SkCanvas* canvas = renderer->getCanvas();
     if (!canvas) return;
+    if (pass == TextFramePass::Glow && !content.hasGlow) return;
+    if (content.sample && content.sample->additive) {
+        // A shutter sample is added into the accumulator at its weight. The texture path draws
+        // each band as ONE image, which can be added straight in (drawBlockTexture); anything that
+        // draws more than once -- the live path, or the whole block with its glow inline -- is
+        // drawn normally into a layer that is added instead.
+        const ResolvedAnimProps& p = animation.props;
+        const bool glitch = (p.clipGT() < 0.999 || p.clipGB() < 0.999) && p.clipGT() < p.clipGB();
+        const bool texture = p.rotateX() != 0.0 || p.rotateY() != 0.0 || animation.forceBlockTexture ||
+                             (animation.scaleAnimated && !glitch);
+        const bool oneDraw = texture && pass != TextFramePass::Glow &&
+                             !(pass == TextFramePass::All && content.hasGlow);
+        if (!oneDraw) {
+            SkPaint add;
+            add.setBlendMode(SkBlendMode::kPlus);
+            add.setAlphaf(static_cast<float>(content.sample->weight));
+            BlockAnimationContent plain = content;
+            plain.sample = nullptr;
+            canvas->saveLayer(nullptr, &add);
+            renderBlockAnimated(plain, style, background, originX, originY, scale, animation, pass);
+            canvas->restore();
+            return;
+        }
+    }
     ResolvedAnimProps props = animation.props;  // local copy: the perspective guard may raise it
 
     const double opacity = clamp01(props.opacity());
@@ -344,7 +369,7 @@ void BlockAnimationRenderer::renderBlockAnimated(
     // so its (confined) shadow matches the neighbouring tilted frames instead of popping to the flat
     // full-buffer shadow.
     if (is3D || animation.forceBlockTexture || (animation.scaleAnimated && !hasGlitch)) {
-        drawBlockTexture(content, paddingX, paddingY, scale, props, fontSize);
+        drawBlockTexture(content, paddingX, paddingY, scale, props, fontSize, pass);
         canvas->restore();
         return;
     }
@@ -383,7 +408,12 @@ void BlockAnimationRenderer::renderBlockAnimated(
                 SkClipOp::kIntersect, true);
         }
         canvas->translate(static_cast<float>(-centerX), static_cast<float>(-centerY));
-        content.draw(originX, originY, BlockDrawLayer::All, false);   // live path: whole block, glow inline
+        switch (pass) {   // live path: whole block, glow inline -- or one band of it
+            case TextFramePass::All:       content.draw(originX, originY, BlockDrawLayer::All, false); break;
+            case TextFramePass::BelowGlow: content.draw(originX, originY, BlockDrawLayer::BelowGlow, false); break;
+            case TextFramePass::AboveGlow: content.draw(originX, originY, BlockDrawLayer::AboveGlow, false); break;
+            case TextFramePass::Glow:      content.drawGlow(originX, originY, 1.0); break;
+        }
         canvas->restore();
     }
 
@@ -394,7 +424,7 @@ void BlockAnimationRenderer::renderBlockAnimated(
 void BlockAnimationRenderer::drawBlockTexture(
     const BlockAnimationContent& content,
     double paddingX, double paddingY, double scale,
-    const ResolvedAnimProps& props, double fontSize) {
+    const ResolvedAnimProps& props, double fontSize, TextFramePass pass) {
     SkCanvas* canvas = renderer->getCanvas();
     const double blockWidth = content.contentWidth + 2.0 * paddingX;
     const double blockHeight = content.contentHeight + 2.0 * paddingY;
@@ -424,7 +454,10 @@ void BlockAnimationRenderer::drawBlockTexture(
     double bakeOffsetX = 0.0, bakeOffsetY = 0.0;
     double blitLocalX = 0.0, blitLocalY = 0.0;
     bool exactBlit = false;
-    if (canvas && renderScale == 1.0) {
+    // An additive (GPU) shutter sample skips it: its sub-pixel offset differs every sample, which
+    // would defeat the bake reuse across the exposure, and the average smears that last half pixel
+    // anyway. A raster sample keeps it -- there a bilinear blit costs more than baking again.
+    if (canvas && renderScale == 1.0 && !(content.sample && content.sample->additive)) {
         const SkMatrix ctm = canvas->getLocalToDeviceAs3x3();
         if (ctm.isTranslate()) {
             const double deviceLeft = -dstWidth / 2.0 + ctm.getTranslateX();
@@ -449,7 +482,7 @@ void BlockAnimationRenderer::drawBlockTexture(
     // Bake one z-band of the flat block into an offscreen image, then let the 3D perspective warp it.
     // The shadow stays baked so the warp tilts it with the glyphs (matching the front end, which
     // transforms one composited flat layer).
-    auto bakeLayer = [&](BlockDrawLayer layer) -> sk_sp<SkImage> {
+    auto bakeUncached = [&](BlockDrawLayer layer) -> sk_sp<SkImage> {
         // Matched to the destination canvas: this texture is drawn straight back onto it
         // below, so a mismatch would cost an upload (or a readback) of the whole block once
         // per z-layer per frame — and the block carries the glow, which is already there.
@@ -465,11 +498,29 @@ void BlockAnimationRenderer::drawBlockTexture(
         offscreen->restore();
         return bake.snapshot();
     };
+    auto bakeLayer = [&](BlockDrawLayer layer) -> sk_sp<SkImage> {
+        if (content.bakeCache) {
+            for (const BlockBakeCache::Entry& e : content.bakeCache->entries) {
+                if (e.layer == layer && e.width == texWidth && e.height == texHeight && e.renderScale == renderScale &&
+                    e.offsetX == bakeOffsetX && e.offsetY == bakeOffsetY && e.letterSpacing == content.letterSpacing)
+                    return e.image;
+            }
+        }
+        sk_sp<SkImage> image = bakeUncached(layer);
+        if (content.bakeCache && image)
+            content.bakeCache->entries.push_back({layer, texWidth, texHeight, renderScale, bakeOffsetX, bakeOffsetY,
+                                                  content.letterSpacing, image});
+        return image;
+    };
     auto drawLayerImage = [&](const sk_sp<SkImage>& image) {
         if (!image) return;
         SkPaint paint;
         paint.setAntiAlias(true);
         paint.setAlphaf(static_cast<float>(opacity));
+        if (content.sample && content.sample->additive) {   // one shutter sample, added at its weight (see renderBlockAnimated)
+            paint.setAlphaf(static_cast<float>(opacity * content.sample->weight));
+            paint.setBlendMode(SkBlendMode::kPlus);
+        }
         if (motionBlurSigma > 0.0) {
             paint.setImageFilter(SkImageFilters::Blur(motionBlurSigma, motionBlurSigma, SkTileMode::kDecal, nullptr));
         }
@@ -493,6 +544,17 @@ void BlockAnimationRenderer::drawBlockTexture(
             SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear),
             &paint, SkCanvas::kStrict_SrcRectConstraint);
     };
+
+    // One band of the block, for motion blur (TextFramePass).
+    switch (pass) {
+        case TextFramePass::All: break;
+        case TextFramePass::BelowGlow: drawLayerImage(bakeLayer(BlockDrawLayer::BelowGlow)); return;
+        case TextFramePass::AboveGlow: drawLayerImage(bakeLayer(BlockDrawLayer::AboveGlow)); return;
+        case TextFramePass::Glow:
+            if (content.hasGlow)
+                content.drawGlow(-dstWidth / 2.0 + margin + paddingX, -dstHeight / 2.0 + margin + paddingY, opacity);
+            return;
+    }
 
     if (!content.hasGlow) {
         // Fast path (no glow): one texture holds the whole block. Byte-identical to before.
@@ -835,7 +897,8 @@ namespace {
 void renderBlockAnimatedFlat(
     subtitle::SkiaRenderer* renderer, const TextClipLayout& layout, const TextClipPaintStyle& style,
     const std::optional<TextClipBackgroundStyle>& background, double originX, double originY, double scale,
-    const TextClipAnimationFrame& animation, GlowFrameCache* glowCache) {
+    const TextClipAnimationFrame& animation, GlowFrameCache* glowCache, TextFramePass pass,
+    const ShutterSample* sample) {
     const double extraLetterSpacing = animation.props.letterSpacing() * style.fontSize;
     TextGlowRenderer glow(renderer, glowCache);
     BlockAnimationContent content;
@@ -856,14 +919,17 @@ void renderBlockAnimatedFlat(
     content.drawShadow = [renderer, &layout, &style, extraLetterSpacing](double ox, double oy) {
         renderShadowLayer(layout, style, ox, oy, renderer, extraLetterSpacing);
     };
-    BlockAnimationRenderer(renderer).renderBlockAnimated(content, style, background, originX, originY, scale, animation);
+    content.bakeCache = sample ? sample->bakes : nullptr;
+    content.letterSpacing = extraLetterSpacing;
+    content.sample = sample;
+    BlockAnimationRenderer(renderer).renderBlockAnimated(content, style, background, originX, originY, scale, animation, pass);
 }
 
 void renderBlockAnimatedCurved(
     subtitle::SkiaRenderer* renderer, const CurvedTextGeometry& geometry, const TextClipLayout& layout,
     const TextClipPaintStyle& style, const std::optional<TextClipBackgroundStyle>& background,
     double originX, double originY, double scale, const TextClipAnimationFrame& animation,
-    GlowFrameCache* glowCache) {
+    GlowFrameCache* glowCache, TextFramePass pass, const ShutterSample* sample) {
     TextGlowRenderer glow(renderer, glowCache);
     CurvedTextPainter painter(renderer, &glow);
     BlockAnimationContent content;
@@ -884,7 +950,9 @@ void renderBlockAnimatedCurved(
     content.drawShadow = [&painter, &geometry, &style](double ox, double oy) {
         painter.drawCurvedShadowOnly(geometry, style, ox, oy);
     };
-    BlockAnimationRenderer(renderer).renderBlockAnimated(content, style, background, originX, originY, scale, animation);
+    content.bakeCache = sample ? sample->bakes : nullptr;
+    content.sample = sample;
+    BlockAnimationRenderer(renderer).renderBlockAnimated(content, style, background, originX, originY, scale, animation, pass);
 }
 
 // Unit-mode animation composed with a static 3D tilt: paint the per-unit animation FLAT into
@@ -894,7 +962,7 @@ void renderBlockAnimatedCurved(
 void renderUnitAnimated3D(
     subtitle::SkiaRenderer* renderer, const TextClipLayout& layout, const TextClipPaintStyle& style,
     const std::optional<TextClipBackgroundStyle>& background, double originX, double originY,
-    double scale, const TextClipAnimationFrame& animation) {
+    double scale, const TextClipAnimationFrame& animation, TextFramePass pass, const ShutterSample* sample) {
     if (!animation.static3D.has_value()) return;
     TextGlowRenderer glow(renderer);
     BlockAnimationContent content;
@@ -911,15 +979,16 @@ void renderUnitAnimated3D(
     content.drawGlow = [renderer, &glow, &layout, &style, &animation](double ox, double oy, double /*opacityMul*/) {
         UnitAnimationRenderer(renderer, &glow).drawUnitAnimatedGlowOnly(layout, style, ox, oy, animation);
     };
+    content.sample = sample;
     const TextClipAnimationFrame tiltFrame = buildStatic3DFrame(animation.static3D->first, animation.static3D->second);
-    BlockAnimationRenderer(renderer).renderBlockAnimated(content, style, background, originX, originY, scale, tiltFrame);
+    BlockAnimationRenderer(renderer).renderBlockAnimated(content, style, background, originX, originY, scale, tiltFrame, pass);
 }
 
 void renderCurvedUnitAnimated3D(
     subtitle::SkiaRenderer* renderer, const CurvedTextGeometry& geometry, const TextClipLine& line,
     const TextClipLayout& layout, const TextClipPaintStyle& style,
     const std::optional<TextClipBackgroundStyle>& background, double originX, double originY,
-    double scale, const TextClipAnimationFrame& animation) {
+    double scale, const TextClipAnimationFrame& animation, TextFramePass pass, const ShutterSample* sample) {
     if (!animation.static3D.has_value()) return;
     TextGlowRenderer glow(renderer);
     BlockAnimationContent content;
@@ -936,8 +1005,9 @@ void renderCurvedUnitAnimated3D(
         UnitAnimationRenderer(renderer, &glow).drawCurvedUnitAnimatedGlowOnly(geometry, line, style, ox, oy, animation);
     };
     (void)layout;
+    content.sample = sample;
     const TextClipAnimationFrame tiltFrame = buildStatic3DFrame(animation.static3D->first, animation.static3D->second);
-    BlockAnimationRenderer(renderer).renderBlockAnimated(content, style, background, originX, originY, scale, tiltFrame);
+    BlockAnimationRenderer(renderer).renderBlockAnimated(content, style, background, originX, originY, scale, tiltFrame, pass);
 }
 
 } // namespace
@@ -969,9 +1039,12 @@ void renderTextFrame(
     double originX, double originY, double scale,
     const std::optional<TextClipAnimationFrame>& animation,
     subtitle::SkiaRenderer* renderer,
-    GlowFrameCache* glowCache) {
+    GlowFrameCache* glowCache,
+    TextFramePass pass,
+    const ShutterSample* sample) {
     SkCanvas* canvas = renderer->getCanvas();
     if (!canvas) return;
+    if (pass == TextFramePass::Glow && !paint.glow.has_value()) return;
 
     const bool hasUnitAnim = animation.has_value() && animation->mode == AnimationMode::UNIT;
     const bool hasBlockAnim = animation.has_value() && animation->mode == AnimationMode::BLOCK;
@@ -979,6 +1052,23 @@ void renderTextFrame(
     // 3D tilt is baked flat then tilted as one piece (renderUnitAnimated3D). Block/flat frames carry
     // the tilt folded into props and flow through the normal texture+3D block path.
     const bool unitStatic3D = hasUnitAnim && animation->static3D.has_value();
+    // The z-band a pass other than Glow paints (Glow is drawn by the glow-only entry points).
+    const BlockDrawLayer layer = pass == TextFramePass::BelowGlow ? BlockDrawLayer::BelowGlow
+                               : pass == TextFramePass::AboveGlow ? BlockDrawLayer::AboveGlow
+                                                                  : BlockDrawLayer::All;
+    const bool glowOnly = pass == TextFramePass::Glow;
+
+    // A shutter sample that does not reach the block renderer (which adds it in itself) is drawn
+    // normally into a layer added at the sample's weight.
+    if (sample && sample->additive && !hasBlockAnim && !unitStatic3D) {
+        SkPaint add;
+        add.setBlendMode(SkBlendMode::kPlus);
+        add.setAlphaf(static_cast<float>(sample->weight));
+        canvas->saveLayer(nullptr, &add);
+        renderTextFrame(layout, paint, background, originX, originY, scale, animation, renderer, glowCache, pass, nullptr);
+        canvas->restore();
+        return;
+    }
 
     if (paint.curveAngle.has_value()) {
         const CurvedTextGeometry geometry = curvedGeometryForLayout(layout, paint);
@@ -988,30 +1078,43 @@ void renderTextFrame(
             for (const auto& l : layout.lines) { if (!l.text.empty()) { line = &l; break; } }
             if (!line) return;
             if (unitStatic3D) {
-                renderCurvedUnitAnimated3D(renderer, geometry, *line, layout, paint, background, originX, originY, scale, *animation);
+                renderCurvedUnitAnimated3D(renderer, geometry, *line, layout, paint, background, originX, originY, scale, *animation, pass, sample);
+            } else if (glowOnly) {
+                UnitAnimationRenderer(renderer, &glow).drawCurvedUnitAnimatedGlowOnly(
+                    geometry, *line, paint, originX, originY, *animation);
             } else {
                 UnitAnimationRenderer(renderer, &glow).renderCurvedUnitAnimated(
-                    geometry, *line, paint, background, originX, originY, *animation);
+                    geometry, *line, paint, background, originX, originY, *animation, false, layer);
             }
         } else if (hasBlockAnim) {
-            renderBlockAnimatedCurved(renderer, geometry, layout, paint, background, originX, originY, scale, *animation, glowCache);
+            renderBlockAnimatedCurved(renderer, geometry, layout, paint, background, originX, originY, scale, *animation, glowCache, pass, sample);
+        } else if (glowOnly) {
+            glow.drawGlowLayer(layout, paint, *paint.glow, originX, originY, &geometry);
         } else {
-            CurvedTextPainter(renderer, &glow).drawCurvedStatic(geometry, layout, paint, background, originX, originY);
+            CurvedTextPainter(renderer, &glow).drawCurvedStatic(geometry, layout, paint, background, originX, originY,
+                                                                false, false, layer);
         }
         return;
     }
 
     if (hasUnitAnim) {
         if (unitStatic3D) {
-            renderUnitAnimated3D(renderer, layout, paint, background, originX, originY, scale, *animation);
+            renderUnitAnimated3D(renderer, layout, paint, background, originX, originY, scale, *animation, pass, sample);
         } else {
             TextGlowRenderer glow(renderer);
-            UnitAnimationRenderer(renderer, &glow).renderUnitAnimated(layout, paint, background, originX, originY, *animation);
+            if (glowOnly) {
+                UnitAnimationRenderer(renderer, &glow).drawUnitAnimatedGlowOnly(layout, paint, originX, originY, *animation);
+            } else {
+                UnitAnimationRenderer(renderer, &glow).renderUnitAnimated(layout, paint, background, originX, originY,
+                                                                          *animation, false, layer);
+            }
         }
     } else if (hasBlockAnim) {
-        renderBlockAnimatedFlat(renderer, layout, paint, background, originX, originY, scale, *animation, glowCache);
+        renderBlockAnimatedFlat(renderer, layout, paint, background, originX, originY, scale, *animation, glowCache, pass, sample);
+    } else if (glowOnly) {
+        TextGlowRenderer(renderer).drawGlowLayer(layout, paint, *paint.glow, originX, originY, nullptr, 1.0, 0.0);
     } else {
-        renderLayout(layout, paint, background, originX, originY, renderer);
+        renderLayout(layout, paint, background, originX, originY, renderer, 0.0, false, false, layer);
     }
 }
 
@@ -1105,6 +1208,123 @@ AnimatedExtent computeAnimatedExtent(
     }
 
     return {halfW, halfH};
+}
+
+// ── Motion blur travel ───────────────────────────────────────────────────────
+
+namespace {
+
+// Largest distance a corner of a boxW x boxH box (centred on its pivot) lands apart under two
+// animation transforms.
+double cornerTravel(const SkMatrix& ma, const SkMatrix& mb, double boxW, double boxH) {
+    const SkPoint corners[4] = {
+        {static_cast<float>(-boxW / 2.0), static_cast<float>(-boxH / 2.0)},
+        {static_cast<float>(boxW / 2.0), static_cast<float>(-boxH / 2.0)},
+        {static_cast<float>(boxW / 2.0), static_cast<float>(boxH / 2.0)},
+        {static_cast<float>(-boxW / 2.0), static_cast<float>(boxH / 2.0)}};
+    double travel = 0.0;
+    for (const SkPoint& c : corners) {
+        const SkPoint pa = ma.mapPoint(c);
+        const SkPoint pb = mb.mapPoint(c);
+        if (!std::isfinite(pa.fX) || !std::isfinite(pa.fY) || !std::isfinite(pb.fX) || !std::isfinite(pb.fY)) continue;
+        travel = std::max(travel, static_cast<double>(SkPoint::Distance(pa, pb)));
+    }
+    return travel;
+}
+
+// Edges an inset clip or a letter-spacing change moves (block mode only: unit frames carry them
+// per unit, and the per-unit transform covers what matters there).
+double edgeTravel(const ResolvedAnimProps& a, const ResolvedAnimProps& b, double fontSize,
+                  double boxW, double boxH, int longestLine) {
+    double t = 0.0;
+    t = std::max(t, std::abs(a.clipT() - b.clipT()) * boxH);
+    t = std::max(t, std::abs(a.clipB() - b.clipB()) * boxH);
+    t = std::max(t, std::abs(a.clipL() - b.clipL()) * boxW);
+    t = std::max(t, std::abs(a.clipR() - b.clipR()) * boxW);
+    t = std::max(t, std::abs(a.clipGT() - b.clipGT()) * boxH);
+    t = std::max(t, std::abs(a.clipGB() - b.clipGB()) * boxH);
+    t = std::max(t, std::abs(a.letterSpacing() - b.letterSpacing()) * fontSize * longestLine);
+    return t;
+}
+
+// Every stagger unit of the layout as (unitIndex, ordinal, box width, box height) -- the grouping
+// collectAnimatedUnits makes, without skipping invisible units.
+template <typename Fn>
+void forEachUnit(const TextClipLayout& layout, UnitGranularity granularity, Fn&& fn) {
+    int slot = 0, drawnIndex = 0, unitOrdinal = 0;
+    for (const TextClipLine& line : layout.lines) {
+        if (line.text.empty()) continue;
+        const double boxH = line.ascent + line.descent;
+        double width = 0.0;
+        bool open = false;
+        auto flush = [&](int index, int ordinal) {
+            if (!open) return;
+            fn(index, ordinal, width, boxH);
+            width = 0.0;
+            open = false;
+        };
+        size_t i = 0;
+        forEachCluster(line.text, [&](const std::string& letter, SkUnichar) {
+            const double advance = i < line.letterAdvances.size() ? line.letterAdvances[i] : 0.0;
+            const int slotIndex = slot++;
+            if (isSpaceGlyph(letter)) {
+                if (granularity == UnitGranularity::WORD && open) { const int o = unitOrdinal++; flush(o, o); }
+                else if (granularity == UnitGranularity::LINE && open) width += advance;
+            } else {
+                const int ordinal = drawnIndex++;
+                width += advance;
+                open = true;
+                if (isPerGlyphGranularity(granularity)) flush(slotIndex, ordinal);
+            }
+            ++i;
+        });
+        if (open) { const int o = unitOrdinal++; flush(o, o); }
+    }
+}
+
+} // namespace
+
+double animationTravel(const std::optional<TextClipAnimationFrame>& a,
+                       const std::optional<TextClipAnimationFrame>& b,
+                       const TextClipLayout& layout, const TextClipPaintStyle& paint,
+                       double blockWidth, double blockHeight) {
+    const double fontSize = paint.fontSize;
+    const bool unitA = a.has_value() && a->mode == AnimationMode::UNIT;
+    const bool unitB = b.has_value() && b->mode == AnimationMode::UNIT;
+    int longestLine = 0;
+    for (const TextClipLine& line : layout.lines) {
+        int n = 0;
+        forEachCluster(line.text, [&n](const std::string&, SkUnichar) { ++n; });
+        longestLine = std::max(longestLine, n);
+    }
+
+    // The block-level transform (a unit frame has none of its own beyond a static tilt).
+    auto blockProps = [](const std::optional<TextClipAnimationFrame>& f) {
+        if (f.has_value() && f->mode == AnimationMode::BLOCK) return f->props;
+        return identityProps();
+    };
+    auto blockFlags = [](const std::optional<TextClipAnimationFrame>& f) {
+        return f.has_value() && f->mode == AnimationMode::BLOCK ? f->flags : AnimationTransformFlags{};
+    };
+    const ResolvedAnimProps pa = blockProps(a), pb = blockProps(b);
+    double travel = cornerTravel(animationMatrix(pa, fontSize, blockWidth, blockHeight, blockFlags(a)),
+                                 animationMatrix(pb, fontSize, blockWidth, blockHeight, blockFlags(b)),
+                                 blockWidth, blockHeight);
+    travel = std::max(travel, edgeTravel(pa, pb, fontSize, blockWidth, blockHeight, longestLine));
+
+    if (unitA || unitB) {
+        // Units transform about their own boxes; a frame that is not in unit mode holds them at rest.
+        const UnitGranularity granularity = unitA ? a->granularity : b->granularity;
+        const AnimationTransformFlags fa = unitA ? a->flags : (unitB ? b->flags : AnimationTransformFlags{});
+        const AnimationTransformFlags fb = unitB ? b->flags : fa;
+        forEachUnit(layout, granularity, [&](int index, int ordinal, double boxW, double boxH) {
+            const ResolvedAnimProps ua = unitA && a->getUnitProps ? a->getUnitProps(index, ordinal) : identityProps();
+            const ResolvedAnimProps ub = unitB && b->getUnitProps ? b->getUnitProps(index, ordinal) : identityProps();
+            travel = std::max(travel, cornerTravel(animationMatrix(ua, fontSize, boxW, boxH, fa),
+                                                   animationMatrix(ub, fontSize, boxW, boxH, fb), boxW, boxH));
+        });
+    }
+    return travel;
 }
 
 } // namespace text

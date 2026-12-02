@@ -110,7 +110,7 @@ The two Skia builds, what the GPU installer adds and why, and the Vulkan 1.4 hea
 
 | gate | command | what it proves |
 |---|---|---|
-| four-way golden sweep | `tools/golden.sh check` (CPU Skia); `BUILD_DIR=$PWD/cmake-build-gpu tools/golden.sh check` with `OPENSHOT_GPU` unset, `=vulkan`, `=lavapipe` (give the GPU arms their own `GOLDEN_OUT`/`GOLDEN_REPORT`) | 170 scenarios, 467 frames; 163 checks with the GPU off, 191 with it on (2026-11-27, `feature/text-counters`); all four green |
+| four-way golden sweep | `tools/golden.sh check` (CPU Skia); `BUILD_DIR=$PWD/cmake-build-gpu tools/golden.sh check` with `OPENSHOT_GPU` unset, `=vulkan`, `=lavapipe` (give the GPU arms their own `GOLDEN_OUT`/`GOLDEN_REPORT`) | 176 scenarios, 492 frames; 166 checks with the GPU off, 194 with it on (2026-12-02, `feature/text-motion-blur`); all four green |
 | GPU unit checks | `OPENSHOT_GPU=vulkan cmake-build-gpu/tests/gpu/openshot-gpu-checks` (and `=lavapipe`) | device lifetime, pools, the single control, readback |
 | effect parity | `OPENSHOT_GPU=vulkan cmake-build-gpu/tests/gpu/openshot-gpu-effect-parity` (and `=lavapipe`, ~45 min) | every fragment against its C++ twin over eight alpha-edge images; refuses a case that never reached the GPU. Exits non-zero today on the per-pass cost gate only (see "What is left", 4) |
 | CUDA interop | `cmake-build-gpu/tests/gpu/openshot-gpu-cuda-interop` | NVDEC/NVENC hand-off, per-pair semaphores |
@@ -392,6 +392,17 @@ GPU like the rest of the text engine. Motion blur accumulates shutter samples in
 `GpuOffscreen` (`Match` gained a colour type) aligned to device pixels. `TextClipReader`,
 `TextAnimationRenderer.h` (`AnimatedUnitItem`) and `GpuOffscreen` changed layout; cpp-third-party
 `feature/text-counters` vendors it. Contract: the service's `doc/TEXT-COUNTERS.md`.
+
+**Also done 2026-12-02: real motion blur on text animations** (`feature/text-motion-blur`, based
+on `feature/text-counters`, not merged). Every text animation is exposed through a 180° shutter
+centred on the frame: `TextClipReader` measures how far the text moves within the exposure
+(`animationTravel`), takes the counters' sample count for it (`motionBlurSamples`, ≤ 48), and
+averages the bands around the glow over the samples, drawing the glow once at the frame's moment
+between them. GPU: an F16 `GpuOffscreen`, and each sample is added straight in at 1/N; a block bake
+is reused across the samples (`BlockBakeCache`). Raster: N32 samples summed in integers. A frame
+that does not move takes no samples and is byte-identical to before (`unit.text_motion_blur`). The
+`blur` track stays a defocus (owner). The front end implements the same contract:
+`doc/TEXT-MOTION-BLUR.md`. `TextClipReader` and `TextAnimationRenderer.h` changed layout.
 
 **Also done 2026-11-20: a faulted GPU fails the export instead of hanging it** (prod XID 43 on an
 L4: four exports blocked for good). Reproduced with the service's `tools/gpu-fault-inject`: once the

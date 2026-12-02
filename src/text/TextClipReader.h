@@ -171,15 +171,30 @@ private:
     /// silhouettes, the baked 3D block textures, the large-sigma shadow — matches its
     /// offscreens to that canvas (GpuOffscreen), so this one call decides where the whole
     /// text engine renders. @a convention must suit where the canvas's pixels end up.
+    /// The text at each shutter sample of one frame's exposure (doc/TEXT-MOTION-BLUR.md); empty
+    /// when nothing moves within it, which draws the frame's own moment alone.
+    using Exposure = std::vector<std::optional<text::TextClipAnimationFrame>>;
+
     void drawFrame(SkCanvas* canvas, subtitle::ColorConvention convention,
                    const ResolvedPlan& plan,
                    const std::optional<text::TextClipAnimationFrame>& animation,
-                   double counterTime);
+                   double counterTime, const Exposure& exposure = {});
+
+    /// drawFrame's motion-blurred form: the bands around the glow averaged over the exposure in a
+    /// float buffer, the glow drawn once at the frame's moment between them. False (nothing drawn)
+    /// when the buffers are not available; the caller then draws the frame's moment alone.
+    bool drawExposure(SkCanvas* canvas, subtitle::ColorConvention convention, const ResolvedPlan& plan,
+                      const std::optional<text::TextClipAnimationFrame>& animation, const Exposure& exposure);
+
+    /// The animation's own frame at clip-local time @a elapsedSec (nullopt = resting text).
+    std::optional<text::TextClipAnimationFrame> animationFrameAt(double elapsedSec) const;
+    /// Shutter sample times of the frame at @a elapsedSec; empty when nothing moves within it.
+    std::vector<double> shutterSampleTimes(double elapsedSec) const;
 
     /// Render one frame using the supplied plan (static when `animation` is empty) into a QImage.
     std::shared_ptr<QImage> renderToQImage(const ResolvedPlan& plan,
                                            const std::optional<text::TextClipAnimationFrame>& animation,
-                                           double counterTime);
+                                           double counterTime, const Exposure& exposure = {});
 
     /// The same frame, left on the GPU for the compositor to draw as a texture, or null
     /// when there is no GPU (every caller then falls back to renderToQImage).
@@ -193,7 +208,7 @@ private:
     std::shared_ptr<openshot::GpuFrame> renderToGpuFrame(
         const ResolvedPlan& plan,
         const std::optional<text::TextClipAnimationFrame>& animation,
-        double counterTime);
+        double counterTime, const Exposure& exposure = {});
 
     /// Clip-local time of a frame, and whether a counter still moves around it (its exposure
     /// included); a settled counter is served from the resting cache, drawn at the clip's end.

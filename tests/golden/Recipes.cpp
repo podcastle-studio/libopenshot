@@ -373,6 +373,22 @@ const text::AnimationPresetMap& presets() {
             p.keyframes.staggerFrom = StaggerFrom::LAST;
             m["drop-words"] = p;
         }
+        {   // the whole box slides in from two font sizes left (motion blur: a straight streak)
+            AnimationPreset p; p.level = AnimationPresetLevel::BOX;
+            p.keyframes.tracks[(size_t)AnimProp::tx] = track({{0, -2}, {100, 0}});
+            p.keyframes.tracks[(size_t)AnimProp::opacity] = track({{0, 0}, {25, 1}, {100, 1}});
+            p.keyframes.easing = CubicBezier{0.22, 1.0, 0.36, 1.0};
+            m["slide-in-box"] = p;
+        }
+        {   // characters spin in about their own centres (motion blur: arcs, per unit)
+            AnimationPreset p; p.level = AnimationPresetLevel::CHAR;
+            p.keyframes.tracks[(size_t)AnimProp::rotate] = track({{0, -150}, {100, 0}});
+            p.keyframes.tracks[(size_t)AnimProp::ty] = track({{0, -0.5}, {100, 0}});
+            p.keyframes.tracks[(size_t)AnimProp::opacity] = track({{0, 0}, {30, 1}, {100, 1}});
+            p.keyframes.staggerFrom = StaggerFrom::FIRST;
+            p.keyframes.easing = CubicBezier{0.22, 1.0, 0.36, 1.0};
+            m["spin-chars"] = p;
+        }
         {   // the editor's Hyper Zoom, verbatim: the box opens 10x zoomed and blurred, then settles
             AnimationPreset p; p.level = AnimationPresetLevel::BOX;
             p.keyframes.tracks[(size_t)AnimProp::blur] =

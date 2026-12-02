@@ -20,6 +20,12 @@ using EmojiPass = subtitle::EmojiPass;
 // This reproduces the flat layer order under the tilt. See tmp/GLOW_TILT_ZORDER_FIX.md.
 enum class BlockDrawLayer { All, BelowGlow, AboveGlow };
 
+// Which part of a whole text frame renderTextFrame paints. Motion blur averages the two bands
+// around the glow over the shutter and draws the glow once, at the frame's own moment, between
+// them (doc/TEXT-MOTION-BLUR.md): BelowGlow = background + shadow, Glow = the glow alone,
+// AboveGlow = stroke + fill, All = everything in z-order.
+enum class TextFramePass { All, BelowGlow, Glow, AboveGlow };
+
 // Base coefficient: fontSize = projectWidth * SIZE_BASE_COEFFICIENT * transformation.size
 constexpr double SIZE_BASE_COEFFICIENT = 1.0 / 240.0;
 

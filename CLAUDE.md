@@ -426,4 +426,9 @@ GPU to take over. Earlier, lower figures in the docs were measured on an Intel i
   load-bearing. Counter glyphs are `AnimatedUnitItem`s (per-glyph `CounterGlyphPlacement`,
   `extraBlur`, `preTransform`), so every paint pass and text animation applies; a number is one
   unit. The frame pad is rounded to whole pixels or the text moves against the static clip.
+- **Text animations are motion-blurred by a 180° shutter** (owner, 2026-12-02; contract shared with
+  the front end: `doc/TEXT-MOTION-BLUR.md`). The `blur` preset track is a defocus, not motion blur;
+  keep the two apart. A frame with no travel takes no samples and must stay byte-identical
+  (`unit.text_motion_blur`). The glow is drawn once per frame, never per sample.
+  `OPENSHOT_TEXT_SHUTTER=0` renders without it for A/B.
 - Qt PNG "quality" 100 means no compression; the harness saves with 10.

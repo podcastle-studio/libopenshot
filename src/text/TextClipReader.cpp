@@ -5,17 +5,21 @@
 #include "../Json.h"
 #include "../gpu/GpuDevice.h"
 #include "../gpu/GpuFrame.h"
+#include "../gpu/GpuOffscreen.h"
 #include "../subtitle/SkiaRenderer.h"
 #include "TextAnimationRenderer.h"
 #include "TextClipRenderer.h"
 #include "TextDrawShared.h"
 #include "TextGlowShader.h"
+#include "counter/CounterEngine.h"
 #include "counter/CounterJson.h"
 
 #include <skia/include/core/SkBitmap.h>
 #include <skia/include/core/SkCanvas.h>
 #include <skia/include/core/SkColor.h>
+#include <skia/include/core/SkImage.h>
 #include <skia/include/core/SkImageInfo.h>
+#include <skia/include/core/SkPaint.h>
 #include <skia/include/core/SkPixmap.h>
 
 #include <QColor>
@@ -23,6 +27,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <regex>
 
@@ -598,7 +604,9 @@ TextClipReader::ResolvedPlan TextClipReader::resolvePlanAtFrame(int64_t frame) c
 void TextClipReader::drawFrame(SkCanvas* canvas, subtitle::ColorConvention convention,
                                const ResolvedPlan& plan,
                                const std::optional<text::TextClipAnimationFrame>& animation,
-                               double counterTime) {
+                               double counterTime, const Exposure& exposure) {
+    if (exposure.size() > 1 && !counter_plan && drawExposure(canvas, convention, plan, animation, exposure))
+        return;
     subtitle::SkiaRenderer renderer(canvas, convention);
 
     // Centre the content box at the frame's centre; rotate around that centre.
@@ -622,10 +630,132 @@ void TextClipReader::drawFrame(SkCanvas* canvas, subtitle::ColorConvention conve
     canvas->restore();
 }
 
+bool TextClipReader::drawExposure(SkCanvas* canvas, subtitle::ColorConvention convention, const ResolvedPlan& plan,
+                                  const std::optional<text::TextClipAnimationFrame>& animation,
+                                  const Exposure& exposure) {
+    // The frame buffer is already sized to the text's reach, so the accumulation covers all of it.
+    constexpr long long MAX_ACCUMULATION_PIXELS = 4096LL * 4096LL;
+    const long long pixels = static_cast<long long>(frame_width) * frame_height;
+    if (pixels <= 0 || pixels > MAX_ACCUMULATION_PIXELS) return false;
+    const int n = static_cast<int>(exposure.size());
+
+    text::BlockBakeCache bakes;   // block mode: one bake per band serves every sample
+    auto draw = [&](SkCanvas* target, const std::optional<text::TextClipAnimationFrame>& frame,
+                    text::TextFramePass pass, text::GlowFrameCache* glowCache,
+                    const text::ShutterSample* sample) {
+        subtitle::SkiaRenderer renderer(target, convention);
+        target->save();
+        target->translate(static_cast<float>(frame_width) / 2.0f, static_cast<float>(frame_height) / 2.0f);
+        if (data.transformation.rotation != 0.0) target->rotate(static_cast<float>(data.transformation.rotation));
+        text::renderTextFrame(plan_layout, plan.paint, plan.background, plan.origin_x, plan.origin_y, 1.0,
+                              frame, &renderer, glowCache, pass, sample);
+        target->restore();
+    };
+    auto composite = [&](const sk_sp<SkImage>& image) {
+        if (!image) return;
+        canvas->save();
+        canvas->resetMatrix();
+        canvas->drawImage(image.get(), 0.0f, 0.0f);
+        canvas->restore();
+    };
+
+    // One band averaged over the exposure, then composited over what the canvas already holds.
+    std::function<void(text::TextFramePass)> expose;
+    GpuOffscreen accum;
+    SkBitmap sample, average;
+    std::vector<uint16_t> sum;
+    if (GpuOffscreen::IsGpuBacked(canvas)) {
+        // GPU: every sample drawn into a layer added at 1/N to a float buffer.
+        accum = GpuOffscreen::Match(canvas, frame_width, frame_height, kRGBA_F16_SkColorType);
+        if (!accum) return false;
+        expose = [&](text::TextFramePass pass) {
+            SkCanvas* acc = accum.canvas();
+            acc->clear(SK_ColorTRANSPARENT);
+            const text::ShutterSample sample{1.0 / n, &bakes};
+            for (const auto& frame : exposure) draw(acc, frame, pass, nullptr, &sample);
+            composite(accum.snapshot());
+        };
+    } else {
+        // Raster: every sample drawn into one premultiplied 8-bit buffer and summed in integers --
+        // the exact average, rounded once, and a fraction of what float blending costs on a CPU.
+        const SkImageInfo info = SkImageInfo::MakeN32Premul(frame_width, frame_height);
+        if (!sample.tryAllocPixels(info) || !average.tryAllocPixels(info)) return false;
+        sum.assign(static_cast<size_t>(pixels) * 4, 0);
+        expose = [&](text::TextFramePass pass) {
+            std::fill(sum.begin(), sum.end(), static_cast<uint16_t>(0));
+            for (const auto& frame : exposure) {
+                sample.eraseColor(SK_ColorTRANSPARENT);
+                SkCanvas target(sample);
+                const text::ShutterSample shared{1.0, &bakes, false};   // drawn normally: summed below
+                draw(&target, frame, pass, nullptr, &shared);
+                for (int y = 0; y < frame_height; ++y) {
+                    const uint8_t* src = static_cast<const uint8_t*>(sample.getAddr(0, y));
+                    uint16_t* acc = sum.data() + static_cast<size_t>(y) * frame_width * 4;
+                    for (int x = 0; x < frame_width * 4; ++x) acc[x] = static_cast<uint16_t>(acc[x] + src[x]);
+                }
+            }
+            const uint32_t half = static_cast<uint32_t>(n) / 2;
+            for (int y = 0; y < frame_height; ++y) {
+                uint8_t* dst = static_cast<uint8_t*>(average.getAddr(0, y));
+                const uint16_t* acc = sum.data() + static_cast<size_t>(y) * frame_width * 4;
+                for (int x = 0; x < frame_width * 4; ++x) dst[x] = static_cast<uint8_t>((acc[x] + half) / n);
+            }
+            average.notifyPixelsChanged();
+            composite(average.asImage());
+        };
+    }
+
+    if (plan.paint.glow.has_value()) {
+        expose(text::TextFramePass::BelowGlow);
+        // The glow is drawn once, at the frame's own moment: it is soft already, and marching it per
+        // sample would multiply the most expensive pass of the text engine by N.
+        draw(canvas, animation, text::TextFramePass::Glow, has_style_keyframes ? nullptr : &glow_cache, nullptr);
+        expose(text::TextFramePass::AboveGlow);
+    } else {
+        expose(text::TextFramePass::All);
+    }
+    return true;
+}
+
+std::optional<text::TextClipAnimationFrame> TextClipReader::animationFrameAt(double elapsedSec) const {
+    if (!has_animation || !timeline.has_value()) return std::nullopt;
+    const text::FramePlan plan = text::planFrame(elapsedSec, *timeline, anim_unit_counts, presets);
+    if (!plan.presetId.has_value()) return std::nullopt;
+    const auto it = presets.find(*plan.presetId);
+    if (it == presets.end()) return std::nullopt;
+    return text::buildAnimationFrame(plan, it->second, elapsedSec);
+}
+
+std::vector<double> TextClipReader::shutterSampleTimes(double elapsedSec) const {
+    // A counter clip's digits have their own shutter (CounterFx::shutter); its text animation is
+    // drawn at the frame's moment.
+    if (!has_animation || !timeline.has_value() || plan_empty || anim_fps <= 0.0 || counter_plan) return {};
+    double shutter = text::TEXT_SHUTTER_ANGLE;
+    // Measurement only: OPENSHOT_TEXT_SHUTTER=<degrees> (0 = off). The render contract is 180.
+    if (const char* env = std::getenv("OPENSHOT_TEXT_SHUTTER")) shutter = std::max(0.0, std::atof(env));
+    if (shutter <= 0.0) return {};
+
+    const double duration = timeline->textDuration;
+    const double half = shutter / 720.0 / anim_fps;
+    auto at = [&](double t) { return animationFrameAt(std::min(std::max(t, 0.0), duration)); };
+    const auto open = at(elapsedSec - half);
+    const auto mid = at(elapsedSec);
+    const auto close = at(elapsedSec + half);
+    const double blockW = plan_content_w + (plan_background ? 2.0 * plan_background->paddingX : 0.0);
+    const double blockH = plan_content_h + (plan_background ? 2.0 * plan_background->paddingY : 0.0);
+    auto travel = [&](const auto& a, const auto& b) {
+        return text::animationTravel(a, b, plan_layout, plan_paint, blockW, blockH);
+    };
+    const double reach = std::max({travel(open, mid), travel(mid, close), travel(open, close)});
+    const int n = text::counter::motionBlurSamples(reach, text::TEXT_MAX_SHUTTER_SAMPLES);
+    if (n <= 1) return {};
+    return text::counter::shutterSampleTimes(elapsedSec, shutter, anim_fps, n, duration);
+}
+
 std::shared_ptr<openshot::GpuFrame> TextClipReader::renderToGpuFrame(
     const ResolvedPlan& plan,
     const std::optional<text::TextClipAnimationFrame>& animation,
-    double counterTime) {
+    double counterTime, const Exposure& exposure) {
     // An empty plan keeps the 1x1 transparent QImage: not worth a surface, and the caller
     // has a cheaper answer for it.
     if (plan_empty || !GpuDevice::Instance().available())
@@ -641,14 +771,14 @@ std::shared_ptr<openshot::GpuFrame> TextClipReader::renderToGpuFrame(
 
     // Pooled surfaces are recycled, so this is load-bearing, not tidiness.
     canvas->clear(SK_ColorTRANSPARENT);
-    drawFrame(canvas, subtitle::ColorConvention::Logical, plan, animation, counterTime);
+    drawFrame(canvas, subtitle::ColorConvention::Logical, plan, animation, counterTime, exposure);
     return gpu;
 }
 
 std::shared_ptr<QImage> TextClipReader::renderToQImage(
     const ResolvedPlan& plan,
     const std::optional<text::TextClipAnimationFrame>& animation,
-    double counterTime) {
+    double counterTime, const Exposure& exposure) {
     if (plan_empty) {
         auto img = std::make_shared<QImage>(1, 1, QImage::Format_RGBA8888_Premultiplied);
         img->fill(QColor(0, 0, 0, 0));
@@ -674,7 +804,7 @@ std::shared_ptr<QImage> TextClipReader::renderToQImage(
             if (canvas) {
                 // Pooled surfaces are recycled, so this is load-bearing, not tidiness.
                 canvas->clear(SK_ColorTRANSPARENT);
-                drawFrame(canvas, subtitle::ColorConvention::QImageBytes, plan, animation, counterTime);
+                drawFrame(canvas, subtitle::ColorConvention::QImageBytes, plan, animation, counterTime, exposure);
                 SkPixmap pixels(skiaInfo, img->bits(), img->bytesPerLine());
                 if (gpu->readback(pixels))
                     return img;
@@ -690,7 +820,7 @@ std::shared_ptr<QImage> TextClipReader::renderToQImage(
         return img;
     }
     SkCanvas canvas(bitmap);
-    drawFrame(&canvas, subtitle::ColorConvention::QImageBytes, plan, animation, counterTime);
+    drawFrame(&canvas, subtitle::ColorConvention::QImageBytes, plan, animation, counterTime, exposure);
 
     return img;
 }
@@ -747,18 +877,11 @@ std::shared_ptr<Frame> TextClipReader::GetFrame(int64_t requested_frame) {
 
     const int sample_count = Frame::GetSamplesPerFrame(requested_frame, info.fps, info.sample_rate, info.channels);
 
-    // Resolve the active animation frame at this frame's clip-relative time (if any).
-    std::optional<text::TextClipAnimationFrame> animFrame;
-    if (has_animation && timeline.has_value()) {
-        const double elapsedSec = std::max(0.0, static_cast<double>(requested_frame - 1) / anim_fps);
-        const text::FramePlan plan = text::planFrame(elapsedSec, *timeline, anim_unit_counts, presets);
-        if (plan.presetId.has_value()) {
-            const auto it = presets.find(*plan.presetId);
-            if (it != presets.end()) {
-                animFrame = text::buildAnimationFrame(plan, it->second, elapsedSec);
-            }
-        }
-    }
+    // Resolve the active animation frame at this frame's clip-relative time (if any), and the
+    // moments its shutter samples (empty when nothing moves within the exposure).
+    const double elapsedSec = std::max(0.0, static_cast<double>(requested_frame - 1) / anim_fps);
+    std::optional<text::TextClipAnimationFrame> animFrame = animationFrameAt(elapsedSec);
+    const std::vector<double> shutterTimes = shutterSampleTimes(elapsedSec);
 
     // A counter is drawn at the frame's clip-local time while it moves; once settled every frame
     // is the clip-end frame, so the resting cache serves it.
@@ -770,7 +893,7 @@ std::shared_ptr<Frame> TextClipReader::GetFrame(int64_t requested_frame) {
     // Whether `image` is the shared resting-frame cache (which must not be handed to a Frame
     // that may draw over it) or a render made for this frame alone (which can be).
     bool image_is_cached = false;
-    if (!has_style_keyframes && !animFrame.has_value() && !counterMoving) {
+    if (!has_style_keyframes && !animFrame.has_value() && !counterMoving && shutterTimes.empty()) {
         // Static / resting phase: the frame is pixel-identical every frame (incl. any static 3D
         // tilt). Render ONCE and reuse the cache — this skips recomputing the (expensive) glow for
         // every resting frame. For a 5s clip with a 1.5s IN that's ~70% of frames served from cache.
@@ -810,29 +933,36 @@ std::shared_ptr<Frame> TextClipReader::GetFrame(int64_t requested_frame) {
                                    (style_keyframes.tiltX.has_value() || style_keyframes.tiltY.has_value());
         const bool forceTexture = has_animation || has_tilt || tiltKeyframed;
         const bool tilt = rp.tiltX != 0.0 || rp.tiltY != 0.0 || forceTexture;
-        std::optional<text::TextClipAnimationFrame> frame = animFrame;
-        if (frame.has_value()) {
-            // Fold the (static or keyframed) 3D tilt into the active animation frame: block frames add
-            // it to their props; unit frames carry it separately (baked flat then tilted as one piece).
-            if (tilt) {
-                if (frame->mode == text::AnimationMode::BLOCK) {
-                    text::composeStatic3DIntoBlockFrame(*frame, rp.tiltX, rp.tiltY);
-                    if (forceTexture) frame->forceBlockTexture = true;
-                } else if (frame->mode == text::AnimationMode::UNIT) {
-                    frame->static3D = std::make_pair(rp.tiltX, rp.tiltY);
+        // Fold the (static or keyframed) 3D tilt into an animation frame: block frames add it to
+        // their props; unit frames carry it separately (baked flat then tilted as one piece). A
+        // moment with no animation is the resting text, tilted the same way.
+        auto prepare = [&](std::optional<text::TextClipAnimationFrame> frame) {
+            if (frame.has_value()) {
+                if (tilt) {
+                    if (frame->mode == text::AnimationMode::BLOCK) {
+                        text::composeStatic3DIntoBlockFrame(*frame, rp.tiltX, rp.tiltY);
+                        if (forceTexture) frame->forceBlockTexture = true;
+                    } else if (frame->mode == text::AnimationMode::UNIT) {
+                        frame->static3D = std::make_pair(rp.tiltX, rp.tiltY);
+                    }
                 }
+            } else if (tilt) {
+                frame = text::buildStatic3DFrame(rp.tiltX, rp.tiltY);
+                if (forceTexture) frame->forceBlockTexture = true;
             }
-        } else if (tilt) {
-            frame = text::buildStatic3DFrame(rp.tiltX, rp.tiltY);
-            if (forceTexture) frame->forceBlockTexture = true;
-        }
+            return frame;
+        };
+        const std::optional<text::TextClipAnimationFrame> frame = prepare(animFrame);
+        Exposure exposure;
+        exposure.reserve(shutterTimes.size());
+        for (double t : shutterTimes) exposure.push_back(prepare(animationFrameAt(t)));
         // Leave the frame on the GPU when there is one: the compositor draws it as a
         // texture, so nothing here reads back, nothing copies the QImage and nothing
         // uploads it again (W17). Only this per-frame branch can do it -- the resting
         // image below is cached across frames and a pooled surface must not outlive the
         // frame that borrowed it.
         const double counterTime = counterMoving ? clipElapsedSec : counterRestTime();
-        if (std::shared_ptr<GpuFrame> gpu = renderToGpuFrame(rp, frame, counterTime)) {
+        if (std::shared_ptr<GpuFrame> gpu = renderToGpuFrame(rp, frame, counterTime, exposure)) {
             auto gpu_frame = std::make_shared<Frame>(
                 requested_frame, gpu->width(), gpu->height(),
                 "#00000000", sample_count, info.channels);
@@ -840,7 +970,7 @@ std::shared_ptr<Frame> TextClipReader::GetFrame(int64_t requested_frame) {
             return gpu_frame;
         }
 
-        image = renderToQImage(rp, frame, counterTime);
+        image = renderToQImage(rp, frame, counterTime, exposure);
     }
 
     if (!image) {

@@ -209,6 +209,31 @@ const std::vector<BenchScenario>& scenarios() {
          s.timeline->Open();
      }},
 
+    // Text that moves fast the whole time, so every frame is motion-blurred (doc/TEXT-MOTION-BLUR.md):
+    // a box sliding in and out with stroke + shadow + background, characters spinning on a loop, and
+    // a glowing word sliding on a loop (glow drawn once a frame, the bands around it averaged).
+    {"text_motion_blur_3", "three text clips in constant fast motion: box slide, looping char spin, looping glow slide",
+     [](Scene& s) {
+         background(s);
+         auto a = text(s, "Swift box", 18.0, 0.5f, 0.22f, true);
+         a.style.strokeColor = "#000000"; a.style.strokeWidthRatio = 0.04;
+         a.style.shadowColor = "#000000"; a.style.shadowBlurRatio = 0.05; a.style.shadowDistanceRatio = 0.1; a.style.shadowAngle = 40.0;
+         a.style.backgroundColor = "#2050FFCC"; a.style.backgroundPaddingXRatio = 0.4; a.style.backgroundPaddingYRatio = 0.25;
+         TextAnimations aa; aa.loopAnimationId = "slide-in-box"; aa.loopAnimationDuration = 0.8;
+         a.animations = aa; a.track = 2;
+         s.timeline->AddClip(textClip(s, a, s.fps.ToDouble()));
+         auto b = text(s, "Spinning characters", 14.0, 0.5f, 0.5f, true);
+         TextAnimations bb; bb.loopAnimationId = "spin-chars"; bb.loopAnimationDuration = 1.0;
+         b.animations = bb; b.track = 2; b.priority = 1;
+         s.timeline->AddClip(textClip(s, b, s.fps.ToDouble()));
+         auto c = text(s, "GLOW", 22.0, 0.5f, 0.8f, true);
+         c.style.glowColor = "#FF8040"; c.style.glowIntensityRatio = 0.8; c.style.glowRangeRatio = 0.5;
+         TextAnimations cc; cc.loopAnimationId = "slide-in-box"; cc.loopAnimationDuration = 0.8;
+         c.animations = cc; c.track = 2; c.priority = 2;
+         s.timeline->AddClip(textClip(s, c, s.fps.ToDouble()));
+         s.timeline->Open();
+     }},
+
     {"transitions_chain", "three videos with two overlapping transitions (zoom+blur+alpha, circle mask + additive overlay)",
      [](Scene& s) {
          background(s);

@@ -13,6 +13,7 @@
 #include "TextClipTypes.h"
 #include "TextCurvedText.h"
 
+#include <skia/include/core/SkImage.h>
 #include <skia/include/core/SkMatrix.h>
 
 #include <functional>
@@ -29,6 +30,29 @@ namespace text {
 
 class TextGlowRenderer;
 struct GlowFrameCache;
+
+// Block textures baked during one motion-blurred frame (doc/TEXT-MOTION-BLUR.md). In block mode the
+// shutter samples of a frame differ only in the transform the baked block is drawn under, so one
+// bake serves every sample with the same key. Unit-mode bakes hold the units' own motion and never
+// use it. Lives for one frame: a pooled GPU snapshot must not outlive the frame that borrowed it.
+struct BlockBakeCache {
+    struct Entry {
+        BlockDrawLayer layer;
+        int width, height;
+        double renderScale, offsetX, offsetY, letterSpacing;
+        sk_sp<SkImage> image;
+    };
+    std::vector<Entry> entries;
+};
+
+// One shutter sample of a motion-blurred frame, reusing `bakes` across the frame's samples. With
+// `additive` it is added at `weight` (1/N) into the exposure's accumulator instead of drawn over it;
+// without, it is drawn normally (a raster exposure sums its samples itself).
+struct ShutterSample {
+    double weight = 1.0;
+    BlockBakeCache* bakes = nullptr;
+    bool additive = true;
+};
 
 // ── Transforms ───────────────────────────────────────────────────────────────
 
@@ -159,6 +183,12 @@ struct BlockAnimationContent {
     // Paint just the drop-shadow layer at (originX, originY). Optional (unset = shadow stays baked
     // into the texture). When set, the 3D path draws the shadow live under the transform.
     std::function<void(double originX, double originY)> drawShadow;
+    // Reuse of the block bakes across one frame's shutter samples (block mode only; null = bake
+    // every time). `letterSpacing` is the one block property that changes what a bake holds.
+    BlockBakeCache* bakeCache = nullptr;
+    double letterSpacing = 0.0;
+    // Set when drawing one shutter sample (see ShutterSample); null = an ordinary draw.
+    const ShutterSample* sample = nullptr;
 };
 
 class BlockAnimationRenderer {
@@ -170,13 +200,14 @@ public:
         const TextClipPaintStyle& style,
         const std::optional<TextClipBackgroundStyle>& background,
         double originX, double originY, double scale,
-        const TextClipAnimationFrame& animation);
+        const TextClipAnimationFrame& animation,
+        TextFramePass pass = TextFramePass::All);
 
 private:
     void drawBlockTexture(
         const BlockAnimationContent& content,
         double paddingX, double paddingY, double scale,
-        const ResolvedAnimProps& props, double fontSize);
+        const ResolvedAnimProps& props, double fontSize, TextFramePass pass);
 
     subtitle::SkiaRenderer* renderer;
 };
@@ -251,7 +282,9 @@ void renderTextFrame(
     double originX, double originY, double scale,
     const std::optional<TextClipAnimationFrame>& animation,
     subtitle::SkiaRenderer* renderer,
-    GlowFrameCache* glowCache = nullptr);
+    GlowFrameCache* glowCache = nullptr,
+    TextFramePass pass = TextFramePass::All,
+    const ShutterSample* sample = nullptr);
 
 // Half-extents (from the content-box centre) the animation reaches across the whole timeline,
 // so the reader can size a fixed frame buffer that never clips the animated glyphs.
@@ -260,6 +293,23 @@ AnimatedExtent computeAnimatedExtent(
     const TextClipLayout& layout, const TextClipPaintStyle& paint,
     double contentWidth, double contentHeight,
     const AnimationTimeline& timeline, const AnimationPresetMap& presets, const UnitCounts& counts);
+
+// ── Motion blur (doc/TEXT-MOTION-BLUR.md) ─────────────────────────────────────
+
+// Every text animation is exposed through a shutter of this angle: a frame is the average of the
+// text drawn at TEXT_SHUTTER_ANGLE / 360 of a frame interval around the frame's own moment.
+constexpr double TEXT_SHUTTER_ANGLE = 180.0;
+// Most shutter samples one frame takes (the counters' cap, so both read the same).
+constexpr int TEXT_MAX_SHUTTER_SAMPLES = 48;
+
+// How far (layout px) anything the animation moves travels between two frames: the largest
+// displacement of a corner of the block, or of any unit's box, plus the edges an inset clip or an
+// animated letter spacing moves. A missing frame is the resting text (identity props). Opacity,
+// blur and colour do not count -- averaging them over a shutter changes nothing visible.
+double animationTravel(const std::optional<TextClipAnimationFrame>& a,
+                       const std::optional<TextClipAnimationFrame>& b,
+                       const TextClipLayout& layout, const TextClipPaintStyle& paint,
+                       double blockWidth, double blockHeight);
 
 } // namespace text
 } // namespace openshot

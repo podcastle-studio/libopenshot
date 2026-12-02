@@ -619,3 +619,29 @@ scripts) is local, git-ignored, in `tmp/runpod-bench/` (`RESUME.md`).
   falls to ~0.5 fps (CPU fallback, **no error**). The 10-minute, 380-clip project uses 2.1–2.3 GB,
   and its GPU memory creeps ~1 MB per clip played ("Known issues").
 - 1080p `transitions_chain` is slower than the same scenario at 4K output on every GPU. Unexplained.
+
+## 2026-12-02 — Text motion blur (`feature/text-motion-blur`)
+
+`gpu-server` (RTX 3090, CUDA 12.8), GPU Skia build (`/usr/local/skia-gpu`), `render` mode,
+`openshot-bench --case text_motion_blur_3:<WxH>:render`. The arms are interleaved over two rounds,
+and the table gives the second round. `OPENSHOT_TEXT_SHUTTER=0` is the unblurred arm. The scenario
+is the worst case: all three clips move fast in every frame (a box slide with stroke, shadow and
+background; a looping per-character spin; a looping glow slide). A real export blurs only the
+frames of an IN/OUT/LOOP that actually move.
+
+| arm | shutter off | 180° | frames |
+|---|---:|---:|---:|
+| GPU 1080p | 163 fps (p50 4.9 ms) | 131 fps (p50 5.7 ms, p95 10.5 ms) | 240 |
+| GPU 2160p | 66 fps (p50 13.7 ms) | 41 fps (p50 23.4 ms, p95 35.2 ms) | 240 |
+| CPU (GPU off) 1080p | 19.0 fps | 10.3 fps | 90 |
+
+- What it took on the GPU. The first version drew every sample into a scratch surface and
+  re-baked the block text every sample: 69 fps at 1080p. Two changes brought it to 131. (1) A
+  box-level band is one texture draw, so it is added straight into the F16 accumulator with
+  `kPlus` at 1/N, with no layer. (2) The bake is reused across the samples. That reuse only works
+  once additive samples skip the sub-pixel "exact blit", whose bake offset changes every sample,
+  so the cache never hit.
+- CPU: F16 blending on raster was the cost, not drawing: the spin clip spent 0.24 ms drawing and
+  27 ms accumulating. N32 samples summed in `uint16` are exact and took the worst case from 6.7 to
+  10.3 fps. The raster samples keep the exact blit: there, a bilinear blit costs more than baking
+  again (7.6 fps with it).
