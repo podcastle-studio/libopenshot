@@ -389,6 +389,24 @@ const text::AnimationPresetMap& presets() {
             p.keyframes.easing = CubicBezier{0.22, 1.0, 0.36, 1.0};
             m["spin-chars"] = p;
         }
+        {   // demo of strong motion blur: the box flies eight font sizes in, linearly
+            AnimationPreset p; p.level = AnimationPresetLevel::BOX;
+            p.keyframes.tracks[(size_t)AnimProp::tx] = track({{0, -8}, {100, 0}});
+            m["fly-in-box"] = p;
+        }
+        {   // demo of strong motion blur: each word whips a full turn while it grows
+            AnimationPreset p; p.level = AnimationPresetLevel::WORD;
+            p.keyframes.tracks[(size_t)AnimProp::rotate] = track({{0, -360}, {100, 0}});
+            p.keyframes.tracks[(size_t)AnimProp::sx] = track({{0, 0.4}, {100, 1}});
+            p.keyframes.tracks[(size_t)AnimProp::sy] = track({{0, 0.4}, {100, 1}});
+            m["whip-words"] = p;
+        }
+        {   // demo of strong motion blur: the box punches in from 4x
+            AnimationPreset p; p.level = AnimationPresetLevel::BOX;
+            p.keyframes.tracks[(size_t)AnimProp::sx] = track({{0, 4}, {100, 1}});
+            p.keyframes.tracks[(size_t)AnimProp::sy] = track({{0, 4}, {100, 1}});
+            m["zoom-punch"] = p;
+        }
         {   // the editor's Hyper Zoom, verbatim: the box opens 10x zoomed and blurred, then settles
             AnimationPreset p; p.level = AnimationPresetLevel::BOX;
             p.keyframes.tracks[(size_t)AnimProp::blur] =

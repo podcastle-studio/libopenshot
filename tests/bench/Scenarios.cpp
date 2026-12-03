@@ -234,6 +234,38 @@ const std::vector<BenchScenario>& scenarios() {
          s.timeline->Open();
      }},
 
+    // Motion-blur demos, one text each: much faster than any production preset (tens of px per frame).
+    {"text_mb_demo_fly", "motion-blur demo: a box flies eight font sizes in, looping every 0.6 s",
+     [](Scene& s) {
+         background(s);
+         auto a = text(s, "FLY IN", 24.0, 0.5f, 0.5f, true);
+         a.style.strokeColor = "#000000"; a.style.strokeWidthRatio = 0.04;
+         a.style.shadowColor = "#000000"; a.style.shadowBlurRatio = 0.05; a.style.shadowDistanceRatio = 0.1; a.style.shadowAngle = 40.0;
+         TextAnimations aa; aa.loopAnimationId = "fly-in-box"; aa.loopAnimationDuration = 0.6;
+         a.animations = aa; a.track = 2;
+         s.timeline->AddClip(textClip(s, a, s.fps.ToDouble()));
+         s.timeline->Open();
+     }},
+    {"text_mb_demo_whip", "motion-blur demo: each word whips a full turn while growing, looping every 0.8 s",
+     [](Scene& s) {
+         background(s);
+         auto b = text(s, "whip these words", 20.0, 0.5f, 0.5f, true);
+         TextAnimations bb; bb.loopAnimationId = "whip-words"; bb.loopAnimationDuration = 0.8;
+         b.animations = bb; b.track = 2;
+         s.timeline->AddClip(textClip(s, b, s.fps.ToDouble()));
+         s.timeline->Open();
+     }},
+    {"text_mb_demo_punch", "motion-blur demo: the box zooms in from 4x, looping every 0.5 s",
+     [](Scene& s) {
+         background(s);
+         auto c = text(s, "PUNCH", 20.0, 0.5f, 0.5f, true);
+         c.style.color = "#F5C66B";
+         TextAnimations cc; cc.loopAnimationId = "zoom-punch"; cc.loopAnimationDuration = 0.5;
+         c.animations = cc; c.track = 2;
+         s.timeline->AddClip(textClip(s, c, s.fps.ToDouble()));
+         s.timeline->Open();
+     }},
+
     {"transitions_chain", "three videos with two overlapping transitions (zoom+blur+alpha, circle mask + additive overlay)",
      [](Scene& s) {
          background(s);
