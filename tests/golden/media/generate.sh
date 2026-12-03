@@ -57,6 +57,15 @@ for vpx in "libvpx vp8" "libvpx-vp9 vp9"; do
     -vf "format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='if(lt(X,W/2),0,255)'" \
     -c:v "$1" -b:v 400k -pix_fmt yuva420p -auto-alt-ref 0 -an "clip_${2}_alpha_320x180_30.webm"
 done
+# Widths that are not a multiple of 8, for unit.odd_width_edge: swscale's x86 yuv->rgb converters
+# leave the last width % 8 pixels of every row unwritten in a tight stride when width % 16 is 2, 4
+# or 6 (FFmpeg 6.1); 308 % 16 = 4, like the 1236 px overlay that showed it. The alpha
+# clip is the WebM overlay case (opaque right half, so its right edge must come out opaque); the
+# H.264 one is plain yuv420p through the same converter.
+ffmpeg -y -hide_banner -v error -f lavfi -i "testsrc2=size=308x180:rate=30" -t 0.5 \
+  -vf "format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='if(lt(X,W/2),0,255)'" \
+  -c:v libvpx-vp9 -b:v 400k -pix_fmt yuva420p -auto-alt-ref 0 -an clip_vp9_alpha_308x180_30.webm
+ffmpeg -y -hide_banner -v error -f lavfi -i "testsrc2=size=308x180:rate=30" -t 0.5 -c:v libx264 -crf 20 -pix_fmt yuv420p -an clip_h264_308x180_30.mp4
 ffmpeg -y -hide_banner -v error -i clip_vp8_alpha_320x180_30.webm -c copy remux_tmp.webm
 mv remux_tmp.webm clip_vp8_alpha_remuxed_320x180_30.webm
 ffmpeg -y -hide_banner -v error -f lavfi -i "testsrc2=size=640x360:rate=30" -t 1 -c:v libx265 -x265-params log-level=error -crf 24 -pix_fmt yuv420p -tag:v hvc1 -an clip_hevc_640x360_30.mp4

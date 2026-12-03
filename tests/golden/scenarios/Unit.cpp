@@ -1563,6 +1563,61 @@ void golden::registerUnitScenarios() {
             checks.push_back({"webm_opaque_vp8_hardware_decode", ok, detail});
         });
 
+    // A clip whose width is not a multiple of 8 must be converted out to its last column.
+    //
+    // swscale's x86 yuv->rgb converters (yuv420p, yuvj420p, yuva420p unscaled to RGBA) work in
+    // 8-pixel blocks and, in a destination stride too tight for the rounded-up row, skip the last
+    // width % 8 pixels of every row: widths with width % 16 of 2, 4 or 6 (these clips are 308).
+    // The reader converted into a tight stride in a pooled buffer, so those columns kept an
+    // earlier frame's pixels: a line of garbage down the right edge of a
+    // 1236 px VP9-with-alpha overlay in export 6b119d5eccf31208ba305111 (2026-12-03). Both clips
+    // here are opaque at their right edge, so an unwritten column shows as alpha below 255 (a
+    // fresh buffer is zero). Software conversion only: that is the path with the converter.
+    addCustom("unit.odd_width_edge", {"unit"}, unitScene,
+        [](Scene& s, std::vector<Captured>&, std::vector<Check>& checks) {
+            openshot::Settings* settings = openshot::Settings::Instance();
+            struct Restore {
+                openshot::Settings* settings;
+                int hardware;
+                bool gpu;
+                ~Restore() { settings->HARDWARE_DECODER = hardware; settings->GPU_DECODE = gpu; }
+            } restore{settings, settings->HARDWARE_DECODER, settings->GPU_DECODE};
+            settings->HARDWARE_DECODER = 0;
+            settings->GPU_DECODE = false;
+
+            for (const char* file : {"clip_vp9_alpha_308x180_30.webm", "clip_h264_308x180_30.mp4"}) {
+                int frames = 0, width = 0, edge_min = 256, bad_pixels = 0;
+                std::string error;
+                try {
+                    openshot::FFmpegReader reader(s.media(file));
+                    reader.DecodeAudio(false);
+                    reader.Open();
+                    for (int i = 1; i <= 8; ++i, ++frames) {
+                        const auto image = reader.GetFrame(i)->GetImage();
+                        const int w = image->width(), h = image->height();
+                        width = w;
+                        for (int y = 0; y < h; ++y) {
+                            const uchar* row = image->constScanLine(y);
+                            for (int x = w - 8; x < w; ++x) {
+                                const int a = row[4 * x + 3];
+                                edge_min = std::min(edge_min, a);
+                                if (a < 247) ++bad_pixels;
+                            }
+                        }
+                    }
+                    reader.Close();
+                } catch (const std::exception& e) {
+                    error = std::string("threw: ") + e.what();
+                }
+                const bool ok = error.empty() && width == 308 && bad_pixels == 0;
+                char detail[256];
+                std::snprintf(detail, sizeof(detail),
+                              "%d frames, width %d: last 8 columns min alpha %d, %d pixels below 247%s%s",
+                              frames, width, edge_min, bad_pixels, error.empty() ? "" : "; ", error.c_str());
+                checks.push_back({std::string("odd_width_edge(") + file + ")", ok, detail});
+            }
+        });
+
     // Hardware decode must not take the process with it.
     //
     // With HARDWARE_DECODER set, FFmpegReader used to throw on the first frame

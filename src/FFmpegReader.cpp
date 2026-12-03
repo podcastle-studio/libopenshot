@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <limits>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -214,8 +215,9 @@ namespace {
 /// happens. The pool is therefore process-wide, locked, and deliberately never destroyed: a
 /// QImage can outlive any static destructor that would take the pool with it.
 ///
-/// Stale contents are not a problem: sws_scale writes every pixel of the destination, which is the
-/// same reason the memset W08 removed was not needed.
+/// Stale contents are not a problem as long as sws_scale writes every pixel of the destination,
+/// which is the same reason the memset W08 removed was not needed. It does so only into a stride
+/// a whole number of 8-pixel blocks wide: see ProcessVideoPacket, step 5b.
 class FrameBufferPool
 {
 public:
@@ -2741,9 +2743,22 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
     // 5b. Allocate aligned RGBA buffer and cached RGB frame
     const int bytes_per_pixel = 4;
 
-    // Force a tight bytes-per-line (no hidden alignment that can truncate the effective width).
+    // The Frame gets a tight bytes-per-line (no hidden alignment that can truncate the effective
+    // width): effects index its pixels as one width * height run.
     const int bytes_per_line = output_width * bytes_per_pixel;
-    const int buf_size = bytes_per_line * output_height;
+
+    // swscale converts into a stride a whole number of 8-pixel blocks wide. Its x86 yuv->rgb
+    // converters (yuv420p, yuvj420p, yuva420p unscaled to RGBA; FFmpeg 6.1) work in 8-pixel
+    // blocks: they round the row up to 8 and, when that rounded row does not fit the destination
+    // stride, do one block fewer, so the last width % 8 pixels of every row are never written
+    // (measured: every width with width % 16 of 2, 4 or 6). With a tight stride and a pooled
+    // buffer those columns kept whatever an earlier frame left there: a 1-4 px line of garbage
+    // down the right edge of such a clip, most visible on a
+    // WebM overlay whose edge should be transparent (export 6b119d5eccf31208ba305111, a 1236 px
+    // wide VP9 with alpha, 2026-12-03). The rows are packed back to the tight stride after the
+    // conversion; widths that are a multiple of 8 (nearly every video) skip that.
+    const int sws_bytes_per_line = ((output_width + 7) & ~7) * bytes_per_pixel;
+    const int buf_size = sws_bytes_per_line * output_height;
 
     // sws_scale may use SIMD (SSE/AVX) internally, writing in 16/32-byte chunks.
     // When linesize is not a multiple of the SIMD width, the last store on the
@@ -2758,7 +2773,8 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
     if (!buffer) throw OutOfMemory("Failed to allocate image buffer", path);
 
     // Defensive: avoid visible garbage if anything is left unwritten
-    // No memset here. sws_scale writes every pixel of the destination, so zeroing it first is a
+    // No memset here. sws_scale writes every pixel of the destination (into the 8-pixel stride
+    // above; into a tight one it does not, see there), so zeroing it first is a
     // second full-frame pass over the same memory for nothing -- 153 ms of a 1279 ms single_video
     // run at 1080p, more than sws_scale itself cost there. The SWS_SIMD_PADDING above is what
     // absorbs the SIMD overshoot; it is deliberately never read.
@@ -2775,6 +2791,7 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
     pFrameRGB->width  = output_width;
     pFrameRGB->height = output_height;
     av_image_fill_arrays(pFrameRGB->data, pFrameRGB->linesize, buffer, (AVPixelFormat) AV_PIX_FMT_RGBA, output_width, output_height, 1);
+    pFrameRGB->linesize[0] = sws_bytes_per_line;
 
     // 6. Reuse sws context; convert to RGBA
     int sws_flags = openshot::Settings::Instance()->HIGH_QUALITY_SCALING ? SWS_BICUBIC : SWS_FAST_BILINEAR;
@@ -2815,6 +2832,13 @@ void FFmpegReader::ProcessVideoPacket(int64_t requested_frame) {
     openshot::GpuCounters::Add(openshot::GpuCounters::DecodedOnCpu);
     sws_scale(img_convert_ctx, pFrame->data, pFrame->linesize, 0, src_h,
               pFrameRGB->data, pFrameRGB->linesize);
+    // Pack the rows to the Frame's tight stride, in place: every row moves towards the start of
+    // the buffer, so none lands on a row not yet moved.
+    if (sws_bytes_per_line != bytes_per_line) {
+        for (int y = 1; y < output_height; ++y)
+            std::memmove(buffer + std::size_t(y) * bytes_per_line,
+                         buffer + std::size_t(y) * sws_bytes_per_line, bytes_per_line);
+    }
 
     // 7. Wrap in Frame and cache
     //
