@@ -2018,4 +2018,48 @@ void golden::registerUnitScenarios() {
             }
         });
 
+    // A subtitle word of punctuation: std::regex recursed once per character and overflowed the
+    // stack. The linear trim has to give what the regex gave ('#' is stripped only at the end).
+    addCustom("unit.subtitle_punctuation_trim", {"unit", "text"}, unitScene,
+        [](Scene&, std::vector<Captured>&, std::vector<Check>& checks) {
+            openshot::subtitle::SubtitleTextStyle style;
+            openshot::subtitle::SubtitleContainerStyle container;
+            container.punctuation = false;
+            const std::vector<std::pair<std::string, std::string>> cases = {
+                {"..hello!!", "hello"}, {"#tag.", "#tag"}, {"..#", ""}, {"#..", ""}, {"a.b", "a.b"},
+                {"...", ""}, {"-x-", "x"}, {"`~^;:_/,x", "x"}, {"", ""}, {"a" + std::string(200000, '.'), "a"}};
+            for (const auto& [in, expected] : cases) {
+                const std::string out = openshot::subtitle::transformText(in, style, container);
+                checks.push_back({"trim_" + in.substr(0, 12), out == expected,
+                                  "\"" + out.substr(0, 20) + "\", expected \"" + expected + "\""});
+            }
+        });
+
+    // Curved text with a long whitespace run: the newline-collapse regex overflowed the stack
+    // in the TextClipReader constructor (and took seconds well before that).
+    addCustom("unit.curved_text_long_whitespace", {"unit", "text"}, unitScene,
+        [](Scene&, std::vector<Captured>&, std::vector<Check>& checks) {
+            openshot::text::TextClipData d;
+            d.value = "a" + std::string(200000, '\n') + " \t b";
+            d.style.fontFamily = "DejaVu Sans";
+            d.style.fontWeight = 400;
+            d.style.color = "#FFFFFF";
+            d.style.curveAngle = 0.0;
+            d.transformation.size = 10;
+            const auto started = std::chrono::steady_clock::now();
+            bool ok = true;
+            std::string message;
+            try {
+                openshot::TextClipReader r(1280, 720, d);
+                r.Open();
+                r.GetFrame(1);
+            } catch (const std::exception& e) {
+                ok = false;
+                message = e.what();
+            }
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            checks.push_back({"renders", ok && seconds < 10,
+                              message.empty() ? std::to_string(seconds) + " s" : message});
+        });
+
 }

@@ -6,7 +6,6 @@
 #include <cctype>
 #include <set>
 #include <cmath>
-#include <regex>
 
 namespace {
 
@@ -103,11 +102,20 @@ std::string transformText(const std::string& text, const SubtitleTextStyle& styl
     }
 
     if (!containerStyle.punctuation) {
-        // Built once. Constructing a std::regex costs ~28 us, and this runs for every word of
-        // every active segment twice per frame (line-discovery pass + current-frame pass), which
-        // made regex compilation alone the largest remaining slice of subtitle render time.
-        static const std::regex kPunctuationEdges("^[.,/!^;:\\-_`~]+|[.,/#!^;:\\-_`~]+$");
-        result = std::regex_replace(result, kPunctuationEdges, "");
+        // Strip leading and trailing punctuation: what the regex
+        // ^[.,/!^;:\-_`~]+|[.,/#!^;:\-_`~]+$ removed ('#' only at the end), as a linear scan.
+        // libstdc++'s regex recursed once per character, so a long run of punctuation in one
+        // word overflowed the stack and killed the worker. Also cheaper than the regex per word.
+        static const char* const kLeading = ".,/!^;:-_`~";
+        static const char* const kTrailing = ".,/#!^;:-_`~";
+        const size_t first = result.find_first_not_of(kLeading);
+        if (first == std::string::npos) {
+            result.clear();
+        } else {
+            result.erase(0, first);
+            const size_t last = result.find_last_not_of(kTrailing);
+            result.erase(last == std::string::npos ? 0 : last + 1);
+        }
     }
     return result;
 }
