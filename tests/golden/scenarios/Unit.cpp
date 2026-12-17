@@ -54,6 +54,12 @@ extern "C" {
 #include "effects/image-processing-lib/src/Effects/effects.h"
 #include "effects/image-processing-lib/src/Planner/EffectPlan.h"
 #include "Json.h"
+#include "QtImageReader.h"
+#include "Exceptions.h"
+#include "subtitle/Helpers.h"
+#include <QImage>
+#include <atomic>
+#include <filesystem>
 
 #include "Frame.h"
 
@@ -1846,11 +1852,12 @@ void golden::registerUnitScenarios() {
             }
             // A cpu step names the C++ function the host must call. Zoom-out and the full-turn
             // rotation were the examples until they left the CPU (2026-09-24); a Gaussian wider
-            // than gaussian.sksl's loop still is one.
-            const fx::EffectPlan cpu = fx::planEffect("BLUR", {{"horizontalRadius", 50000}}, kW, kH);
+            // than gaussian.sksl's loop still is one. Authored radii stop at 10000 (image-processing-lib
+            // 2026-12-17), which at this frame size fits the loop, so the example is at 4K.
+            const fx::EffectPlan cpu = fx::planEffect("BLUR", {{"horizontalRadius", 10000}}, 3840, 2160);
             if (cpu.steps.size() != 1 || cpu.steps.front().kind != fx::PlanStep::Kind::Cpu ||
                 cpu.steps.front().cpu.function != "applyBlurEffect")
-                wrong += std::string(wrong.empty() ? "" : "; ") + "BLUR 50000 names '" +
+                wrong += std::string(wrong.empty() ? "" : "; ") + "BLUR 10000 at 4K names '" +
                          (cpu.steps.empty() ? std::string() : cpu.steps.front().cpu.function) + "'";
             const fx::EffectPlan turn = fx::planEffect("BORDER_REFLECTED_ROTATION", {{"angle", 360}}, kW, kH);
             if (turn.steps.size() != 1 || turn.steps.front().kind != fx::PlanStep::Kind::Identity)
@@ -1979,4 +1986,8 @@ void golden::registerUnitScenarios() {
                               "slowest frame " + std::to_string(slowest) + " s (frame " +
                               std::to_string(slowestFrame) + ", limit 2 s)"});
         });
+
+    // --- Payload values that took a render worker down -------------------------------------
+    // Each of these used to crash or hang the whole process, and with it every export sharing it.
+
 }
