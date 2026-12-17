@@ -1990,4 +1990,32 @@ void golden::registerUnitScenarios() {
     // --- Payload values that took a render worker down -------------------------------------
     // Each of these used to crash or hang the whole process, and with it every export sharing it.
 
+    // A bezier handle of 1e30 or infinity: InterpolateBezierCurve looped for ever once its step
+    // underflowed. Run on a detached thread so a regression fails the check instead of hanging.
+    addCustom("unit.bezier_handles_bounded", {"unit"}, unitScene,
+        [](Scene&, std::vector<Captured>&, std::vector<Check>& checks) {
+            for (const double h : {1e30, -1e30, std::numeric_limits<double>::infinity(), 0.5}) {
+                struct Result { std::atomic<bool> done{false}; double value = 0; };
+                auto result = std::make_shared<Result>();
+                std::thread([result, h] {
+                    openshot::Keyframe k;
+                    openshot::Point a(1, 0, openshot::BEZIER);
+                    a.handle_right = openshot::Coordinate(h, 0);
+                    openshot::Point b(100, 1, openshot::BEZIER);
+                    b.handle_left = openshot::Coordinate(-h, 1);
+                    k.AddPoint(a);
+                    k.AddPoint(b);
+                    result->value = k.GetValue(50);
+                    result->done = true;
+                }).detach();
+                for (int i = 0; i < 200 && !result->done; ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                const bool ok = result->done && std::isfinite(result->value) &&
+                                result->value >= 0 && result->value <= 1;
+                checks.push_back({"handle_" + std::to_string(h), ok,
+                                  result->done ? "value " + std::to_string(result->value)
+                                               : "GetValue did not return within 10 s"});
+            }
+        });
+
 }
