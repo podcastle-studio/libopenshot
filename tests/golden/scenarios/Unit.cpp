@@ -2062,4 +2062,35 @@ void golden::registerUnitScenarios() {
                               message.empty() ? std::to_string(seconds) + " s" : message});
         });
 
+    // A .cube LUT with a NaN or infinite domain: every index became INT_MIN and the lookup read
+    // gigabytes before the table. Such a domain is ignored, so the LUT grades as with the default.
+    addCustom("unit.lut_nonfinite_domain", {"unit"}, unitScene,
+        [](Scene&, std::vector<Captured>&, std::vector<Check>& checks) {
+            const auto dir = std::filesystem::temp_directory_path() / ("golden-lut-" + std::to_string(::getpid()));
+            std::filesystem::create_directories(dir);
+            const auto write = [&](const std::string& name, const std::string& header) {
+                std::ofstream f(dir / name);
+                f << "LUT_3D_SIZE 2\n" << header;
+                for (int b = 0; b < 2; ++b)
+                    for (int g = 0; g < 2; ++g)
+                        for (int r = 0; r < 2; ++r)
+                            f << (1 - r) << " " << g << " " << (0.5 * b) << "\n";
+                return (dir / name).string();
+            };
+            const auto grade = [](const std::string& path) {
+                auto frame = std::make_shared<openshot::Frame>(1, 64, 64, "#336699");
+                frame->AddColor(64, 64, "#3366cc");
+                openshot::ColorMap(path).GetFrame(frame, 1);
+                return frame->GetImage()->copy();
+            };
+            const QImage reference = grade(write("plain.cube", ""));
+            for (const auto& [name, header] : std::vector<std::pair<std::string, std::string>>{
+                     {"nan.cube", "DOMAIN_MIN nan nan nan\nDOMAIN_MAX 1 1 1\n"},
+                     {"inf.cube", "DOMAIN_MIN -inf -inf -inf\nDOMAIN_MAX inf inf inf\n"}}) {
+                const QImage graded = grade(write(name, header));
+                checks.push_back({name, graded == reference, graded == reference ? "" : "differs from the default domain"});
+            }
+            std::filesystem::remove_all(dir);
+        });
+
 }
