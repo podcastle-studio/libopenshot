@@ -2093,4 +2093,41 @@ void golden::registerUnitScenarios() {
             std::filesystem::remove_all(dir);
         });
 
+    // An image upload whose bytes are SVG: QtSvg loaded the files its <image> elements named,
+    // painting other exports' media into this one. SVG content is only opened from a .svg file
+    // and only when self-contained; ordinary images and the service's own shapes still open.
+    addCustom("unit.svg_uploads", {"unit"}, unitScene,
+        [](Scene&, std::vector<Captured>&, std::vector<Check>& checks) {
+            const auto dir = std::filesystem::temp_directory_path() / ("golden-svg-" + std::to_string(::getpid()));
+            std::filesystem::create_directories(dir);
+            QImage secret(8, 8, QImage::Format_RGBA8888);
+            secret.fill(Qt::red);
+            secret.save(QString::fromStdString((dir / "secret.png").string()));
+            const auto write = [&](const std::string& name, const std::string& body) {
+                std::ofstream(dir / name) << body;
+                return (dir / name).string();
+            };
+            const std::string head = R"svg(<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="8" height="8">)svg";
+            const std::string leak = head + R"svg(<image xlink:href=")svg" + (dir / "secret.png").string() + R"svg(" width="8" height="8"/></svg>)svg";
+            const auto opens = [](const std::string& path) {
+                try {
+                    openshot::QtImageReader r(path);
+                    r.Open();
+                    r.GetFrame(1);
+                    return true;
+                } catch (const std::exception&) {
+                    return false;
+                }
+            };
+            checks.push_back({"svg_bytes_named_png", !opens(write("upload.png", leak)), ""});
+            checks.push_back({"svg_with_file_href", !opens(write("upload.svg", leak)), ""});
+            checks.push_back({"svg_with_relative_href",
+                              !opens(write("rel.svg", head + R"svg(<image href="secret.png" width="8" height="8"/></svg>)svg")), ""});
+            checks.push_back({"svg_with_url_href",
+                              !opens(write("url.svg", head + R"svg(<rect fill="url( 'other.svg#g' )" width="8" height="8"/></svg>)svg")), ""});
+            checks.push_back({"self_contained_svg_opens",
+                              opens(write("shape.svg", head + R"svg(<defs><linearGradient id="g"><stop offset="0" stop-color="#f00"/></linearGradient></defs><rect fill="url(#g)" width="8" height="8"/><path d="M0 0 L8 8" stroke="#000"/></svg>)svg")), ""});
+            checks.push_back({"png_opens", opens((dir / "secret.png").string()), ""});
+            std::filesystem::remove_all(dir);
+        });
 }
