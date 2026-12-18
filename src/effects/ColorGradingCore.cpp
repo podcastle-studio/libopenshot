@@ -378,7 +378,9 @@ bool parseCubeText(const char* text, int textLen,
             char* endPtr = nullptr;
             const float v = strtof(p, &endPtr);
             if (endPtr == p) break;
-            target[i] = v;
+            // strtof accepts "nan" and "inf"; a non-finite domain made every LUT index INT_MIN
+            // and the lookup read gigabytes before the table. Keep the default for that channel.
+            if (std::isfinite(v)) target[i] = v;
             p = endPtr;
         }
         skipLine();

@@ -54,6 +54,12 @@ extern "C" {
 #include "effects/image-processing-lib/src/Effects/effects.h"
 #include "effects/image-processing-lib/src/Planner/EffectPlan.h"
 #include "Json.h"
+#include "QtImageReader.h"
+#include "Exceptions.h"
+#include "subtitle/Helpers.h"
+#include <QImage>
+#include <atomic>
+#include <filesystem>
 
 #include "Frame.h"
 
@@ -1563,6 +1569,61 @@ void golden::registerUnitScenarios() {
             checks.push_back({"webm_opaque_vp8_hardware_decode", ok, detail});
         });
 
+    // A clip whose width is not a multiple of 8 must be converted out to its last column.
+    //
+    // swscale's x86 yuv->rgb converters (yuv420p, yuvj420p, yuva420p unscaled to RGBA) work in
+    // 8-pixel blocks and, in a destination stride too tight for the rounded-up row, skip the last
+    // width % 8 pixels of every row: widths with width % 16 of 2, 4 or 6 (these clips are 308).
+    // The reader converted into a tight stride in a pooled buffer, so those columns kept an
+    // earlier frame's pixels: a line of garbage down the right edge of a
+    // 1236 px VP9-with-alpha overlay in export 6b119d5eccf31208ba305111 (2026-12-03). Both clips
+    // here are opaque at their right edge, so an unwritten column shows as alpha below 255 (a
+    // fresh buffer is zero). Software conversion only: that is the path with the converter.
+    addCustom("unit.odd_width_edge", {"unit"}, unitScene,
+        [](Scene& s, std::vector<Captured>&, std::vector<Check>& checks) {
+            openshot::Settings* settings = openshot::Settings::Instance();
+            struct Restore {
+                openshot::Settings* settings;
+                int hardware;
+                bool gpu;
+                ~Restore() { settings->HARDWARE_DECODER = hardware; settings->GPU_DECODE = gpu; }
+            } restore{settings, settings->HARDWARE_DECODER, settings->GPU_DECODE};
+            settings->HARDWARE_DECODER = 0;
+            settings->GPU_DECODE = false;
+
+            for (const char* file : {"clip_vp9_alpha_308x180_30.webm", "clip_h264_308x180_30.mp4"}) {
+                int frames = 0, width = 0, edge_min = 256, bad_pixels = 0;
+                std::string error;
+                try {
+                    openshot::FFmpegReader reader(s.media(file));
+                    reader.DecodeAudio(false);
+                    reader.Open();
+                    for (int i = 1; i <= 8; ++i, ++frames) {
+                        const auto image = reader.GetFrame(i)->GetImage();
+                        const int w = image->width(), h = image->height();
+                        width = w;
+                        for (int y = 0; y < h; ++y) {
+                            const uchar* row = image->constScanLine(y);
+                            for (int x = w - 8; x < w; ++x) {
+                                const int a = row[4 * x + 3];
+                                edge_min = std::min(edge_min, a);
+                                if (a < 247) ++bad_pixels;
+                            }
+                        }
+                    }
+                    reader.Close();
+                } catch (const std::exception& e) {
+                    error = std::string("threw: ") + e.what();
+                }
+                const bool ok = error.empty() && width == 308 && bad_pixels == 0;
+                char detail[256];
+                std::snprintf(detail, sizeof(detail),
+                              "%d frames, width %d: last 8 columns min alpha %d, %d pixels below 247%s%s",
+                              frames, width, edge_min, bad_pixels, error.empty() ? "" : "; ", error.c_str());
+                checks.push_back({std::string("odd_width_edge(") + file + ")", ok, detail});
+            }
+        });
+
     // Hardware decode must not take the process with it.
     //
     // With HARDWARE_DECODER set, FFmpegReader used to throw on the first frame
@@ -1791,11 +1852,12 @@ void golden::registerUnitScenarios() {
             }
             // A cpu step names the C++ function the host must call. Zoom-out and the full-turn
             // rotation were the examples until they left the CPU (2026-09-24); a Gaussian wider
-            // than gaussian.sksl's loop still is one.
-            const fx::EffectPlan cpu = fx::planEffect("BLUR", {{"horizontalRadius", 50000}}, kW, kH);
+            // than gaussian.sksl's loop still is one. Authored radii stop at 10000 (image-processing-lib
+            // 2026-12-17), which at this frame size fits the loop, so the example is at 4K.
+            const fx::EffectPlan cpu = fx::planEffect("BLUR", {{"horizontalRadius", 10000}}, 3840, 2160);
             if (cpu.steps.size() != 1 || cpu.steps.front().kind != fx::PlanStep::Kind::Cpu ||
                 cpu.steps.front().cpu.function != "applyBlurEffect")
-                wrong += std::string(wrong.empty() ? "" : "; ") + "BLUR 50000 names '" +
+                wrong += std::string(wrong.empty() ? "" : "; ") + "BLUR 10000 at 4K names '" +
                          (cpu.steps.empty() ? std::string() : cpu.steps.front().cpu.function) + "'";
             const fx::EffectPlan turn = fx::planEffect("BORDER_REFLECTED_ROTATION", {{"angle", 360}}, kW, kH);
             if (turn.steps.size() != 1 || turn.steps.front().kind != fx::PlanStep::Kind::Identity)
@@ -1923,5 +1985,149 @@ void golden::registerUnitScenarios() {
             checks.push_back({"frame_time", slowest < 2.0,
                               "slowest frame " + std::to_string(slowest) + " s (frame " +
                               std::to_string(slowestFrame) + ", limit 2 s)"});
+        });
+
+    // --- Payload values that took a render worker down -------------------------------------
+    // Each of these used to crash or hang the whole process, and with it every export sharing it.
+
+    // A bezier handle of 1e30 or infinity: InterpolateBezierCurve looped for ever once its step
+    // underflowed. Run on a detached thread so a regression fails the check instead of hanging.
+    addCustom("unit.bezier_handles_bounded", {"unit"}, unitScene,
+        [](Scene&, std::vector<Captured>&, std::vector<Check>& checks) {
+            for (const double h : {1e30, -1e30, std::numeric_limits<double>::infinity(), 0.5}) {
+                struct Result { std::atomic<bool> done{false}; double value = 0; };
+                auto result = std::make_shared<Result>();
+                std::thread([result, h] {
+                    openshot::Keyframe k;
+                    openshot::Point a(1, 0, openshot::BEZIER);
+                    a.handle_right = openshot::Coordinate(h, 0);
+                    openshot::Point b(100, 1, openshot::BEZIER);
+                    b.handle_left = openshot::Coordinate(-h, 1);
+                    k.AddPoint(a);
+                    k.AddPoint(b);
+                    result->value = k.GetValue(50);
+                    result->done = true;
+                }).detach();
+                for (int i = 0; i < 200 && !result->done; ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                const bool ok = result->done && std::isfinite(result->value) &&
+                                result->value >= 0 && result->value <= 1;
+                checks.push_back({"handle_" + std::to_string(h), ok,
+                                  result->done ? "value " + std::to_string(result->value)
+                                               : "GetValue did not return within 10 s"});
+            }
+        });
+
+    // A subtitle word of punctuation: std::regex recursed once per character and overflowed the
+    // stack. The linear trim has to give what the regex gave ('#' is stripped only at the end).
+    addCustom("unit.subtitle_punctuation_trim", {"unit", "text"}, unitScene,
+        [](Scene&, std::vector<Captured>&, std::vector<Check>& checks) {
+            openshot::subtitle::SubtitleTextStyle style;
+            openshot::subtitle::SubtitleContainerStyle container;
+            container.punctuation = false;
+            const std::vector<std::pair<std::string, std::string>> cases = {
+                {"..hello!!", "hello"}, {"#tag.", "#tag"}, {"..#", ""}, {"#..", ""}, {"a.b", "a.b"},
+                {"...", ""}, {"-x-", "x"}, {"`~^;:_/,x", "x"}, {"", ""}, {"a" + std::string(200000, '.'), "a"}};
+            for (const auto& [in, expected] : cases) {
+                const std::string out = openshot::subtitle::transformText(in, style, container);
+                checks.push_back({"trim_" + in.substr(0, 12), out == expected,
+                                  "\"" + out.substr(0, 20) + "\", expected \"" + expected + "\""});
+            }
+        });
+
+    // Curved text with a long whitespace run: the newline-collapse regex overflowed the stack
+    // in the TextClipReader constructor (and took seconds well before that).
+    addCustom("unit.curved_text_long_whitespace", {"unit", "text"}, unitScene,
+        [](Scene&, std::vector<Captured>&, std::vector<Check>& checks) {
+            openshot::text::TextClipData d;
+            d.value = "a" + std::string(200000, '\n') + " \t b";
+            d.style.fontFamily = "DejaVu Sans";
+            d.style.fontWeight = 400;
+            d.style.color = "#FFFFFF";
+            d.style.curveAngle = 0.0;
+            d.transformation.size = 10;
+            const auto started = std::chrono::steady_clock::now();
+            bool ok = true;
+            std::string message;
+            try {
+                openshot::TextClipReader r(1280, 720, d);
+                r.Open();
+                r.GetFrame(1);
+            } catch (const std::exception& e) {
+                ok = false;
+                message = e.what();
+            }
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            checks.push_back({"renders", ok && seconds < 10,
+                              message.empty() ? std::to_string(seconds) + " s" : message});
+        });
+
+    // A .cube LUT with a NaN or infinite domain: every index became INT_MIN and the lookup read
+    // gigabytes before the table. Such a domain is ignored, so the LUT grades as with the default.
+    addCustom("unit.lut_nonfinite_domain", {"unit"}, unitScene,
+        [](Scene&, std::vector<Captured>&, std::vector<Check>& checks) {
+            const auto dir = std::filesystem::temp_directory_path() / ("golden-lut-" + std::to_string(::getpid()));
+            std::filesystem::create_directories(dir);
+            const auto write = [&](const std::string& name, const std::string& header) {
+                std::ofstream f(dir / name);
+                f << "LUT_3D_SIZE 2\n" << header;
+                for (int b = 0; b < 2; ++b)
+                    for (int g = 0; g < 2; ++g)
+                        for (int r = 0; r < 2; ++r)
+                            f << (1 - r) << " " << g << " " << (0.5 * b) << "\n";
+                return (dir / name).string();
+            };
+            const auto grade = [](const std::string& path) {
+                auto frame = std::make_shared<openshot::Frame>(1, 64, 64, "#336699");
+                frame->AddColor(64, 64, "#3366cc");
+                openshot::ColorMap(path).GetFrame(frame, 1);
+                return frame->GetImage()->copy();
+            };
+            const QImage reference = grade(write("plain.cube", ""));
+            for (const auto& [name, header] : std::vector<std::pair<std::string, std::string>>{
+                     {"nan.cube", "DOMAIN_MIN nan nan nan\nDOMAIN_MAX 1 1 1\n"},
+                     {"inf.cube", "DOMAIN_MIN -inf -inf -inf\nDOMAIN_MAX inf inf inf\n"}}) {
+                const QImage graded = grade(write(name, header));
+                checks.push_back({name, graded == reference, graded == reference ? "" : "differs from the default domain"});
+            }
+            std::filesystem::remove_all(dir);
+        });
+
+    // An image upload whose bytes are SVG: QtSvg loaded the files its <image> elements named,
+    // painting other exports' media into this one. SVG content is only opened from a .svg file
+    // and only when self-contained; ordinary images and the service's own shapes still open.
+    addCustom("unit.svg_uploads", {"unit"}, unitScene,
+        [](Scene&, std::vector<Captured>&, std::vector<Check>& checks) {
+            const auto dir = std::filesystem::temp_directory_path() / ("golden-svg-" + std::to_string(::getpid()));
+            std::filesystem::create_directories(dir);
+            QImage secret(8, 8, QImage::Format_RGBA8888);
+            secret.fill(Qt::red);
+            secret.save(QString::fromStdString((dir / "secret.png").string()));
+            const auto write = [&](const std::string& name, const std::string& body) {
+                std::ofstream(dir / name) << body;
+                return (dir / name).string();
+            };
+            const std::string head = R"svg(<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="8" height="8">)svg";
+            const std::string leak = head + R"svg(<image xlink:href=")svg" + (dir / "secret.png").string() + R"svg(" width="8" height="8"/></svg>)svg";
+            const auto opens = [](const std::string& path) {
+                try {
+                    openshot::QtImageReader r(path);
+                    r.Open();
+                    r.GetFrame(1);
+                    return true;
+                } catch (const std::exception&) {
+                    return false;
+                }
+            };
+            checks.push_back({"svg_bytes_named_png", !opens(write("upload.png", leak)), ""});
+            checks.push_back({"svg_with_file_href", !opens(write("upload.svg", leak)), ""});
+            checks.push_back({"svg_with_relative_href",
+                              !opens(write("rel.svg", head + R"svg(<image href="secret.png" width="8" height="8"/></svg>)svg")), ""});
+            checks.push_back({"svg_with_url_href",
+                              !opens(write("url.svg", head + R"svg(<rect fill="url( 'other.svg#g' )" width="8" height="8"/></svg>)svg")), ""});
+            checks.push_back({"self_contained_svg_opens",
+                              opens(write("shape.svg", head + R"svg(<defs><linearGradient id="g"><stop offset="0" stop-color="#f00"/></linearGradient></defs><rect fill="url(#g)" width="8" height="8"/><path d="M0 0 L8 8" stroke="#000"/></svg>)svg")), ""});
+            checks.push_back({"png_opens", opens((dir / "secret.png").string()), ""});
+            std::filesystem::remove_all(dir);
         });
 }

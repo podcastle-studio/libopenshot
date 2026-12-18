@@ -51,7 +51,12 @@ namespace openshot{
 
 		double t = 0.5;
 		double t_step = 0.25;
-		do {
+		double y = left.co.Y;
+		// At most 64 halvings: t_step is then below double precision, so t no longer moves and a
+		// curve that has not converged never will. Handles of 1e30 or infinity used to spin here
+		// for ever, holding a render thread until the pod restarted. Curves that converge do so
+		// long before this, with the same result as before.
+		for (int iteration = 0; iteration < 64; ++iteration) {
 			// Bernstein polynoms
 			double B[4] = {1, 3, 3, 1};
 			double oneMinTExp = 1;
@@ -63,7 +68,7 @@ namespace openshot{
 				B[4 - i - 1] *= oneMinTExp;
 			}
 			double const x = p0.X * B[0] + p1.X * B[1] + p2.X * B[2] + p3.X * B[3];
-			double const y = p0.Y * B[0] + p1.Y * B[1] + p2.Y * B[2] + p3.Y * B[3];
+			y = p0.Y * B[0] + p1.Y * B[1] + p2.Y * B[2] + p3.Y * B[3];
 			if (fabs(target - x) < allowed_error) {
 				return y;
 			}
@@ -74,7 +79,11 @@ namespace openshot{
 				t += t_step;
 			}
 			t_step /= 2;
-		} while (true);
+		}
+		// Not converged: the best estimate, or a straight line when the handles are not finite.
+		if (std::isfinite(y))
+			return y;
+		return left.co.Y + (right.co.Y - left.co.Y) * std::clamp((target - left.co.X) / X_diff, 0.0, 1.0);
 	}
 	// Interpolate two points using the right Point's interpolation method
 	double InterpolateBetween(Point const & left, Point const & right, double target, double allowed_error) {
