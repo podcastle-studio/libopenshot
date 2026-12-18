@@ -26,11 +26,11 @@
 #include <QImage>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
-#include <regex>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -46,9 +46,29 @@ constexpr double SHADOW_BLUR_SIGMA_MULTIPLIER = 3.0;
 // Curved text is a single unbroken line bent along the path — collapse hard breaks (and the
 // whitespace around them) to single spaces so it lays out as one line. Mirrors the frontend
 // `value.replace(/\s*\n+\s*/g, ' ')`.
+//
+// A linear scan: every whitespace run that contains a newline becomes one space, which is what the
+// regex \s*\n+\s* replaced. libstdc++'s regex recursed per character (a long whitespace run
+// overflowed the stack and killed the worker) and was super-linear (8,000 spaces took ~8 s).
 std::string collapseNewlines(const std::string& value) {
-    static const std::regex re(R"(\s*\n+\s*)");
-    return std::regex_replace(value, re, " ");
+    const auto isSpace = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+    std::string out;
+    out.reserve(value.size());
+    for (size_t i = 0; i < value.size();) {
+        if (!isSpace(value[i])) {
+            out.push_back(value[i++]);
+            continue;
+        }
+        size_t end = i;
+        bool hasNewline = false;
+        while (end < value.size() && isSpace(value[end])) hasNewline |= value[end++] == '\n';
+        if (hasNewline)
+            out.push_back(' ');
+        else
+            out.append(value, i, end - i);
+        i = end;
+    }
+    return out;
 }
 
 // Outward margin (px) the text effects (shadow, stroke, gaussian blur, glow beams) extend beyond

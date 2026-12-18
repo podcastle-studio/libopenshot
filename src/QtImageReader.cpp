@@ -20,6 +20,8 @@
 
 #include <algorithm>
 #include <thread>
+#include <QByteArray>
+#include <QFile>
 #include <QString>
 #include <QImage>
 #include <QPainter>
@@ -45,6 +47,67 @@ QtImageReader::~QtImageReader()
     Close();
 }
 
+namespace {
+
+bool hasSvgExtension(const QString& path) {
+    const QString lower = path.toLower();
+    return lower.endsWith(".svg") || lower.endsWith(".svgz");
+}
+
+// Skips whitespace, an optional '=' and an opening quote, from @a i.
+int skipToValue(const QByteArray& s, int i) {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '=' ||
+                            s[i] == '"' || s[i] == '\'' || s[i] == '('))
+        ++i;
+    return i;
+}
+
+// QtSvg loads what an SVG refers to: <image xlink:href="/other/job/frame.png"> painted another
+// export's local media into this one. An SVG is only rendered when everything it uses is inside
+// it -- links to its own elements (#id) and embedded raster data. The service's generated shapes
+// use neither, so they are unaffected.
+bool svgIsSelfContained(const QByteArray& raw) {
+    const QByteArray s = raw.toLower();
+    if (s.contains("<!entity") || s.contains("@import"))
+        return false;
+    for (const char* attribute : {"href", "url("}) {
+        for (int at = s.indexOf(attribute); at >= 0; at = s.indexOf(attribute, at + 1)) {
+            const int v = skipToValue(s, at + static_cast<int>(qstrlen(attribute)));
+            if (v >= s.size()) return false;
+            if (s[v] == '#') continue;
+            if (s.mid(v, 5) == "data:" && !s.mid(v, 40).contains("svg")) continue;
+            return false;
+        }
+    }
+    return true;
+}
+
+// Throws unless the file may be decoded. SVG content is accepted only from a file named .svg
+// (QImageReader decides the format from the content, so any upload whose bytes are SVG was
+// rendered as one), only uncompressed, and only self-contained.
+void refuseUnsafeSvg(const QString& path) {
+    QImageReader sniff(path);
+    sniff.setDecideFormatFromContent(true);
+    const QByteArray format = sniff.format().toLower();
+    const bool svgContent = format == "svg" || format == "svgz";
+    if (!svgContent && !hasSvgExtension(path))
+        return;
+    if (!hasSvgExtension(path))
+        throw openshot::InvalidFile("QtImageReader: SVG content in a file not named .svg is not opened.",
+                                    path.toStdString());
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return;   // the open below reports it
+    const QByteArray bytes = file.readAll();
+    if (bytes.startsWith("\x1f\x8b"))
+        throw openshot::InvalidFile("QtImageReader: compressed SVG is not opened.", path.toStdString());
+    if (!svgIsSelfContained(bytes))
+        throw openshot::InvalidFile("QtImageReader: SVG refers to files or URLs outside itself.",
+                                    path.toStdString());
+}
+
+} // namespace
+
 // Open image file
 void QtImageReader::Open()
 {
@@ -53,6 +116,8 @@ void QtImageReader::Open()
     {
         bool loaded = false;
         QSize default_svg_size;
+
+        refuseUnsafeSvg(path);
 
         // Retry up to 3 times with short backoff (helps with transient NFS hiccups)
         int open_ret = 0; // unused, mirrors style from FFmpegReader change

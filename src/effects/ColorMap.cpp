@@ -118,7 +118,8 @@ void ColorMap::Impl::applyTrilinearLut(const float* lut, int size,
             const float dspan = domain_span ? domain_span[c] : 1.0f;
             for (int i = 0; i < 256; i++) {
                 float t = ((float)i * inv255 - dmin) / dspan;
-                t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+                // !(t > 0) also catches NaN, which the plain comparisons let through.
+                t = !(t > 0.0f) ? 0.0f : (t > 1.0f ? 1.0f : t);
                 float f = t * sizeM1;
                 int i0 = (int)f;
                 if (i0 > size - 1) i0 = size - 1;
@@ -301,7 +302,9 @@ void ColorMap::Impl::load_cube_file()
         lut_domain_min[c] = parsed_domain_min[c];
         const float span = parsed_domain_max[c] - parsed_domain_min[c];
         // The editor collapses a degenerate span to 1 rather than dividing by zero; so does this.
-        lut_domain_span[c] = std::abs(span) < 1e-12f ? 1.0f : span;
+        // A non-finite one (inf - inf, or a huge domain) is treated the same way.
+        lut_domain_span[c] = (std::abs(span) < 1e-12f || !std::isfinite(span)) ? 1.0f : span;
+        if (!std::isfinite(lut_domain_min[c])) lut_domain_min[c] = 0.0f;
     }
 
     needs_lut_refresh = false;
